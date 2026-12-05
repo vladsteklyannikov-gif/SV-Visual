@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "svvisuals",
+  "version": "${version}",
+  "name": "SV Visuals",
+  "description": "SV Visuals — премиальный визуальный клиент-мод для Minecraft 1.21.4 в стиле Pulse Visuals: ClickGUI, TargetESP, ChinaHat, JumpCircles, Trails, ViewModel, 3D Косметика (головы, крылья, мечи, булавы, рюкзаки).",
+  "authors": ["SV Team"],
+  "contact": {},
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.svvisuals.SVVisualsClient"
+    ]
+  },
+  "mixins": [
+    "svvisuals.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.9",
+    "minecraft": "~1.21.4",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
