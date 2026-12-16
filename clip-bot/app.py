@@ -8,7 +8,7 @@ import requests
 from flask import Flask, request, abort
 from PIL import Image, ImageDraw, ImageFont
 logging.basicConfig(level=logging.INFO)
-TOKEN=os.getenv("BOT_TOKEN","")
+TOKEN=(os.getenv("BOT_TOKEN") or os.getenv("BOT-TOKEN") or "").strip()
 BASE="https://api.telegram.org/bot"+TOKEN
 SECRET=hmac.new(TOKEN.encode(),b"clipstudio-hook",hashlib.sha256).hexdigest()
 PUBLIC=os.getenv("RENDER_EXTERNAL_URL","").rstrip("/")
