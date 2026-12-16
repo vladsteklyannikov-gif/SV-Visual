@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from array import array
 import requests
 from flask import Flask, request, abort, Response, send_file
+from itsdangerous import URLSafeTimedSerializer, BadData
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
 logging.basicConfig(level=logging.INFO)
@@ -20,7 +21,7 @@ CHUNK_MAX=8*1024*1024
 UPLOAD_TTL=7200
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.6.0"
+VERSION="2.7.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -31,8 +32,31 @@ app.config["MAX_CONTENT_LENGTH"]=1024*1024
 jobs=queue.Queue(3); updates=queue.Queue(100)
 modes={}; banners={}; busy=set(); seen=set(); order=deque(); lock=threading.Lock()
 FONT="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-tickets={}
+UPLOAD_MODES=("ai","cut","banner","express","ai_express")
+# Stable signing key survives Render process restarts; distinct from the Telegram webhook secret.
+UPLOAD_SIGNER=URLSafeTimedSerializer(hmac.new(TOKEN.encode(),b"clipstudio-upload-v1",hashlib.sha256).hexdigest() if TOKEN else secrets.token_hex(32),salt="upload-ticket-v1",signer_kwargs={"digest_method":hashlib.sha256})
 upload_slots=threading.BoundedSemaphore(1)
+def make_upload_ticket(chat,mode,ttl=UPLOAD_TTL):
+    if mode not in UPLOAD_MODES: raise ValueError("Invalid upload mode")
+    return UPLOAD_SIGNER.dumps({"c":int(chat),"m":mode,"e":int(time.time())+ttl,"n":secrets.token_urlsafe(18)})
+def read_upload_ticket(ticket):
+    if len(ticket)>1024: return None
+    try:
+        p=UPLOAD_SIGNER.loads(ticket,max_age=UPLOAD_TTL)
+        chat,mode,expires=p["c"],p["m"],p["e"]
+        if type(chat) is not int or chat<=0 or mode not in UPLOAD_MODES or type(expires) is not int or expires<=time.time(): return None
+        return chat,mode,expires
+    except (BadData,KeyError,TypeError,ValueError): return None
+def cleanup_uploads():
+    # Caller holds lock; skip active writes.
+    if not upload_slots.acquire(blocking=False): return
+    try:
+        now=time.time()
+        for key,st in list(partial_uploads.items()):
+            if st.get("expires",0)<=now:
+                partial_uploads.pop(key,None)
+                if not st.get("complete"): Path(st["path"]).unlink(missing_ok=True)
+    finally: upload_slots.release()
 def api(method,data=None,files=None):
     try:
         r=requests.post(BASE+"/"+method,data=data or {},files=files,timeout=(15,180)).json()
@@ -79,7 +103,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 2.6",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 2.7",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -561,28 +585,61 @@ def upload_link(chat,mode):
     if not PUBLIC: send(chat,"Загрузка через браузер пока недоступна.",back(mode)); return
     if mode=="banner" and not Path("/app/banner.mp4").exists():
         send(chat,"Встроенный рекламный файл отсутствует.",back(mode)); return
-    ticket=secrets.token_urlsafe(24)
-    with lock:
-        now=time.time()
-        for key,(owner,_,expires) in list(tickets.items()):
-            if owner==chat or expires<now:
-                tickets.pop(key,None)
-                partial=partial_uploads.pop(key,None)
-                if partial and not partial.get("complete"): Path(partial["path"]).unlink(missing_ok=True)
-        if len(tickets)>=100: send(chat,"Слишком много запросов. Попробуй позже.",back(mode)); return
-        tickets[ticket]=(chat,mode,now+UPLOAD_TTL)
-    send(chat,"📤 Персональная ссылка действительна 2 часа. Выбери видео до 2 ГБ, дождись окончания загрузки. Результат придёт в этот чат. Не пересылай ссылку другим.",{"inline_keyboard":[[{"text":"Открыть загрузчик видео","url":PUBLIC+"/upload/"+ticket}],[{"text":"🏠 Главное меню","callback_data":"home"}]]})
+    with lock: cleanup_uploads()
+    ticket=make_upload_ticket(chat,mode)
+    send(chat,"📤 Персональная ссылка действительна 2 часа и сохраняет силу после перезапуска приложения. Выбери видео до 2 ГБ, дождись окончания загрузки. Результат придёт в этот чат. Не пересылай ссылку другим.",{"inline_keyboard":[[{"text":"Открыть загрузчик видео","url":PUBLIC+"/upload/"+ticket}],[{"text":"🏠 Главное меню","callback_data":"home"}]]})
 
-
-@app.route("/upload/<ticket>",methods=["GET","POST"])
+@app.route("/upload/<ticket>",methods=["GET","POST"],strict_slashes=False)
 def browser_upload(ticket):
-    with lock: data=tickets.get(ticket)
-    if not data or data[2]<time.time(): return "Ссылка истекла. Открой новую в Telegram.",410
+    data=read_upload_ticket(ticket)
+    if not data: return "Ссылка недействительна или истекла. Открой новую в Telegram.",410
     if request.method=="GET":
-        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#10182b;color:#f5f8ff;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#202c45;border-radius:22px;padding:24px}h1{color:#62dcff}input,button,progress{width:100%;margin:12px 0}button{background:#6254d9;color:white;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#bac7e0}</style><main><h1>🎬 CLIP STUDIO 2.2</h1><p>Загрузить исходное видео</p><small>До 2 ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status"></p></main><script>
+        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.7</h1><p>Загрузить исходное видео</p><small>До 2 ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status"></p></main><script>
 const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=2147483648,CHUNK=8388608;
-async function state(){const r=await fetch(location.pathname+'/status',{cache:'no-store'});if(!r.ok)throw Error('Ссылка недействительна. Открой новую в Telegram.');return r.json()}
-b.onclick=async()=>{const v=f.files[0];if(!v||v.size<1||v.size>MAX){s.textContent='Выбери видео до 2 ГБ.';return}b.disabled=true;f.disabled=true;try{let st=await state(),offset=st.offset;if(st.total&&st.total!==v.size)throw Error('Выбран другой файл. Открой новую ссылку.');while(offset<v.size){const end=Math.min(offset+CHUNK,v.size);let done=false;for(let attempt=0;attempt<4&&!done;attempt++){try{const r=await fetch(location.pathname+'?offset='+offset+'&total='+v.size,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:v.slice(offset,end)});if(!r.ok){const msg=await r.text();if(r.status===429||r.status>=500)throw Error(msg);throw Object.assign(Error(msg),{fatal:true})}const x=await r.json();offset=x.offset;done=true;if(x.complete){p.value=100;s.textContent='✅ Видео принято. Результат придёт в Telegram.';return}}catch(e){if(e.fatal||attempt===3)throw e;await new Promise(r=>setTimeout(r,1500*(attempt+1)));const st=await state();offset=st.offset;if(st.complete){p.value=100;s.textContent='✅ Видео принято.';return}if(offset>=end)done=true}}p.value=100*offset/v.size;s.textContent='Загружено '+Math.round(p.value)+'% ('+(offset/1048576).toFixed(1)+' МБ)'}s.textContent='✅ Видео принято.'}catch(e){s.textContent=e.message+' — можно нажать кнопку повторно и продолжить с сохранённой позиции.';b.disabled=false;f.disabled=false}};
+const uploadPath=location.pathname.replace(/\/+$/,'');
+async function state(){
+  const r=await fetch(uploadPath+'/status',{cache:'no-store'});
+  if(r.status===410||r.status===404)throw Object.assign(Error('Ссылка недействительна или истекла. Открой новую в Telegram.'),{fatal:true});
+  if(!r.ok)throw Error('Сервер временно недоступен. Повтори попытку.');
+  return r.json();
+}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+b.onclick=async()=>{
+  const v=f.files[0];if(!v||v.size<1||v.size>MAX){s.textContent='Выбери видео до 2 ГБ.';return}
+  b.disabled=true;f.disabled=true;
+  try{
+    let st=await state(),offset=st.offset,failures=0;
+    if(st.complete){p.value=100;s.textContent='✅ Видео уже принято.';return}
+    if(st.total&&st.total!==v.size)throw Error('Выбран другой файл. Открой новую ссылку.');
+    while(true){
+      if(offset>=v.size){
+        st=await state();
+        if(st.complete){p.value=100;s.textContent='✅ Видео принято. Результат придёт в Telegram.';return}
+        if(st.offset>=v.size){s.textContent='Проверяю видео…';await wait(1500);if(++failures>20)throw Error('Проверка ещё не завершена. Повтори попытку.');continue}
+        offset=st.offset;
+      }
+      const end=Math.min(offset+CHUNK,v.size);
+      try{
+        const r=await fetch(uploadPath+'?offset='+offset+'&total='+v.size,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:v.slice(offset,end)});
+        if(!r.ok){
+          const msg=await r.text();
+          if(r.status===429||r.status===409||r.status>=500)throw Error(msg);
+          throw Object.assign(Error(msg),{fatal:true});
+        }
+        const x=await r.json();offset=x.offset;failures=0;
+        if(x.complete){p.value=100;s.textContent='✅ Видео принято. Результат придёт в Telegram.';return}
+      }catch(e){
+        if(e.fatal||++failures>4)throw e;
+        await wait(1500*failures);
+        st=await state();
+        if(st.complete){p.value=100;s.textContent='✅ Видео уже принято.';return}
+        if(st.total&&st.total!==v.size)throw Error('Размер файла изменился. Открой новую ссылку.');
+        offset=st.offset;
+      }
+      p.value=100*offset/v.size;s.textContent='Загружено '+Math.round(p.value)+'% ('+(offset/1048576).toFixed(1)+' МБ)';
+    }
+  }catch(e){s.textContent=e.message+' — если ссылка действует, можно повторить загрузку.';b.disabled=false;f.disabled=false}
+};
 </script></html>"""
         return Response(html,mimetype="text/html",headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY"})
     try: offset=int(request.args.get("offset","-1")); total=int(request.args.get("total","0"))
@@ -593,15 +650,15 @@ b.onclick=async()=>{const v=f.files[0];if(!v||v.size<1||v.size>MAX){s.textConten
     try:
         chat,mode,expires=data
         with lock:
-            if tickets.get(ticket)!=data: return "Ссылка изменена.",410
             st=partial_uploads.get(ticket)
             if st and st.get("complete"): return {"offset":st["total"],"complete":True}
             if chat in busy: return "Предыдущая задача активна.",409
             if st is None:
-                if offset!=0: return "Начни загрузку заново.",409
+                if offset!=0: return "Сервер перезапустился; загрузка продолжится с начала.",409
+                if len(partial_uploads)>=100: return "Слишком много активных загрузок.",429
                 if shutil.disk_usage(tempfile.gettempdir()).free<total+DISK_RESERVE: return "Недостаточно места на бесплатном сервере.",507
                 fd,path=tempfile.mkstemp(prefix="clip-upload-",suffix=".mp4"); os.close(fd)
-                st={"path":path,"total":total,"offset":0,"complete":False}; partial_uploads[ticket]=st
+                st={"path":path,"total":total,"offset":0,"complete":False,"expires":expires}; partial_uploads[ticket]=st
             if total!=st["total"]: return "Размер файла изменился.",409
             current=st["offset"]
         if offset<current and offset+length<=current: return {"offset":current,"complete":False}
@@ -624,20 +681,19 @@ b.onclick=async()=>{const v=f.files[0];if(!v||v.size<1||v.size>MAX){s.textConten
         if st["offset"]<total: return {"offset":st["offset"],"complete":False}
         try: probe(st["path"])
         except Exception:
-            with lock: partial_uploads.pop(ticket,None); tickets.pop(ticket,None)
+            with lock: partial_uploads.pop(ticket,None)
             Path(st["path"]).unlink(missing_ok=True)
             return "Файл не является поддерживаемым видео до 2 часов.",400
         if not submit(chat,mode,{"path":st["path"]},None):
-            with lock: partial_uploads.pop(ticket,None); tickets.pop(ticket,None)
+            with lock: partial_uploads.pop(ticket,None)
             return "Очередь занята. Создай новую ссылку.",429
         with lock: st["complete"]=True
         return {"offset":total,"complete":True}
     finally: upload_slots.release()
-@app.get("/upload/<ticket>/status")
+@app.get("/upload/<ticket>/status",strict_slashes=False)
 def upload_status(ticket):
+    if not read_upload_ticket(ticket): abort(410)
     with lock:
-        data=tickets.get(ticket)
-        if not data or data[2]<time.time(): abort(410)
         st=partial_uploads.get(ticket)
         if not st: return {"offset":0,"total":0,"complete":False}
         return {"offset":st["offset"],"total":st["total"],"complete":st["complete"]}

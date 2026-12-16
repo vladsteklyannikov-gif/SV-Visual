@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.6.0"
+    assert client.get("/healthz").json["version"]=="2.7.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -34,15 +34,15 @@ print("Overlay and embedded banner tests passed")
 with module.app.test_client() as client:
     assert client.get("/healthz").json["upload_max_bytes"]==2147483648
     import time
-    module.tickets["test-chunk"]=(987,"cut",time.time()+120)
-    assert client.get("/upload/test-chunk/status").json["offset"]==0
-    assert client.post("/upload/test-chunk?offset=0&total=2147483649",data=b"abc").status_code==413
-    response=client.post("/upload/test-chunk?offset=0&total=6",data=b"abc")
+    ticket=module.make_upload_ticket(987,"cut",ttl=120)
+    prefix="/upload/"+ticket
+    assert client.get(prefix+"/status").json["offset"]==0
+    assert client.post(prefix+"?offset=0&total=2147483649",data=b"abc").status_code==413
+    response=client.post(prefix+"?offset=0&total=6",data=b"abc")
     assert response.status_code==200 and response.json["offset"]==3
-    assert client.post("/upload/test-chunk?offset=0&total=6",data=b"abc").json["offset"]==3
-    assert client.get("/upload/test-chunk/status").json["offset"]==3
-    Path(module.partial_uploads.pop("test-chunk")["path"]).unlink()
-    module.tickets.pop("test-chunk")
+    assert client.post(prefix+"?offset=0&total=6",data=b"abc").json["offset"]==3
+    assert client.get(prefix+"/status").json["offset"]==3
+    Path(module.partial_uploads.pop(ticket)["path"]).unlink()
 print("2 GiB chunk upload tests passed")
 
 assert module.section_starts({},150)==[0,30,60,90,120]
@@ -91,3 +91,18 @@ with patch.object(module,"video_metadata",return_value=({},150)), patch.object(m
     assert batch.call_args.kwargs["express"] is True
     assert batch.call_args.args[2]==[0,30,60,90,120]
 print("AI express routing and link processing tests passed")
+
+with module.app.test_client() as client:
+    first=module.make_upload_ticket(12345,"banner")
+    second=module.make_upload_ticket(12345,"banner")
+    assert first!=second
+    module.partial_uploads.clear()
+    # Both links are still valid with no in-memory issuance records.
+    for token in (first,second):
+        assert client.get("/upload/"+token).status_code==200
+        assert client.get("/upload/"+token+"/status").json["offset"]==0
+        assert client.get("/upload/"+token+"/status/").status_code==200
+        assert module.read_upload_ticket(token)[:2]==(12345,"banner")
+    assert client.get("/upload/"+first+"x").status_code==410
+    assert client.get("/upload/"+module.make_upload_ticket(12345,"banner",ttl=-1)).status_code==410
+print("Stateless signed upload links and expiration tests passed")
