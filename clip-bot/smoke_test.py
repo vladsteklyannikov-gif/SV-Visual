@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.7.0"
+    assert client.get("/healthz").json["version"]=="2.8.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -75,13 +75,23 @@ with tempfile.TemporaryDirectory() as tmp:
     delivered=[]
     old_sendvideo,old_send=module.sendvideo,module.send
     try:
-        module.sendvideo=lambda chat,path,caption: delivered.append((chat,caption,path.exists()))
+        module.sendvideo=lambda chat,path,caption: delivered.append((chat,caption,path.exists(),module.probe(path)[2:]))
         module.send=lambda *args:None
-        module.render_batch(1,source,module.even(35),p,False,express=True)
-        assert len(delivered)==5 and all(x[2] for x in delivered)
+        from unittest.mock import patch as mock_patch
+        artifact=module.encode_express(source,0,9,p)
+        assert module.probe(artifact[0])[2:]==(1080,1920)
+        def fast_fixture(src,start,i,folder):
+            sub=folder/f"clip{i}"; sub.mkdir()
+            out=sub/"fixture.mp4"
+            import shutil
+            shutil.copyfile(artifact[0],out)
+            return out,"1080x1920",sub
+        with mock_patch.object(module,"encode_express",side_effect=fast_fixture):
+            module.render_batch(1,source,module.even(35),p,False,express=True)
+        assert len(delivered)==5 and all(x[2] and x[3]==(1080,1920) for x in delivered)
     finally:
         module.sendvideo, module.send=old_sendvideo,old_send
-print("Express stream copy and five-clip pipeline tests passed")
+print("Express vertical crop and five-clip pipeline tests passed")
 
 assert any(button["callback_data"]=="ai_express" for row in module.back("ai")["inline_keyboard"] for button in row)
 assert any(button["callback_data"]=="upload_ai_express" for row in module.back("ai_express")["inline_keyboard"] for button in row)

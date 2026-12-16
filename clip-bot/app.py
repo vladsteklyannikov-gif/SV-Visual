@@ -21,7 +21,7 @@ CHUNK_MAX=8*1024*1024
 UPLOAD_TTL=7200
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.7.0"
+VERSION="2.8.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -68,7 +68,7 @@ def menu():
 def back(mode=""):
     rows=[]
     if mode in ("ai","cut","banner","express","ai_express"): rows.append([{"text":"📤 Загрузить большой файл","callback_data":"upload_"+mode}])
-    if mode=="cut": rows.append([{"text":"⚡ Экспресс без перекодирования","callback_data":"express"}])
+    if mode=="cut": rows.append([{"text":"⚡ Экспресс 9:16","callback_data":"express"}])
     if mode=="ai": rows.append([{"text":"⚡ ИИ Экспресс","callback_data":"ai_express"}])
     if mode=="ai_express": rows.append([{"text":"🤖 ИИ с субтитрами","callback_data":"ai"}])
     if mode=="express": rows.append([{"text":"🎬 Нарезка с субтитрами","callback_data":"cut"}])
@@ -103,7 +103,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 2.7",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 2.8",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -380,7 +380,8 @@ def subs(src,start,folder,audio):
     srt.write_text("\n\n".join(f"{i}\n{tc(a)} --> {tc(b)}\n{txt}" for i,(a,b,txt) in enumerate(rows,1)),encoding="utf-8")
     return srt
 def clip(src,start,out,srt):
-    vf="crop=w='max(2,trunc(min(iw,ih*9/16)/2)*2)':h='max(2,trunc(min(ih,iw*16/9)/2)*2)',fps=30,scale=1080:1920:flags=fast_bilinear,setsar=1"
+    # Normalize non-square pixels first, then center-crop a true 9:16 frame.
+    vf="scale=w='max(2,trunc(iw*sar/2)*2)':h=ih:flags=fast_bilinear,setsar=1,crop=w='max(2,trunc(min(iw,ih*9/16)/2)*2)':h='max(2,trunc(min(ih,iw*16/9)/2)*2)':x='(iw-ow)/2':y='(ih-oh)/2',fps=30,scale=1080:1920:flags=fast_bilinear,setsar=1"
     if srt: vf+=",subtitles="+str(srt)+":force_style='FontName=DejaVu Sans,FontSize=17,PrimaryColour=&H00FFFFFF,OutlineColour=&H00101010,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=30,Bold=1'"
     ff("-ss",start,"-i",src,"-t","30","-map","0:v:0","-map","0:a:0?","-vf",vf,"-c:v","libx264","-threads","1","-preset","ultrafast","-tune","zerolatency","-pix_fmt","yuv420p","-b:v","1800k","-maxrate","2200k","-bufsize","4400k","-c:a","aac","-b:a","96k","-movflags","+faststart",out)
 def transfer_result(chat,path,caption):
@@ -485,8 +486,11 @@ def copy_clip(src,start,out):
 def encode_express(src,start,i,folder):
     sub=folder/f"clip{i}"; sub.mkdir()
     out=sub/f"clip-{i:02d}.mp4"
-    dur,w,h=copy_clip(src,start,out)
-    return out,f"⚡ Экспресс {i}/5\n{w}×{h} • {dur:.1f} с • Без перекодирования и субтитров",sub
+    # Express skips speech recognition, but follows the same mandatory portrait crop.
+    clip(src,start,out,None)
+    dur,_,w,h=probe(out)
+    if (w,h)!=(1080,1920): raise RuntimeError("Не удалось сформировать вертикальное видео.")
+    return out,f"⚡ Экспресс {i}/5\n1080×1920 • 9:16 • {dur:.1f} с • Без субтитров",sub
 def render_batch(chat,src,starts,folder,audio,express=False):
     # Single encoder plus one network uploader. Keep memory and disk bounded.
     began=time.monotonic(); sent=0
@@ -551,7 +555,7 @@ def work(chat,mode,source,fid):
             else: raise RuntimeError("Встроенный рекламный файл отсутствует в сборке.")
             send(chat,"🎦 Вставляю рекламу ровно посередине…"); insert(chat,src,ad,folder); return
         if mode in ("express","ai_express"):
-            send(chat,"⚡ Видео получено. Копирую пять фрагментов без перекодирования…")
+            send(chat,"⚡ Видео получено. Обрезаю пять фрагментов до 1080×1920…")
             starts=section_starts(meta,dur) if mode=="ai_express" and "meta" in locals() else (smart(src,dur,audio) if mode=="ai_express" else even(dur))
             render_batch(chat,src,starts,folder,audio,express=True); return
         send(chat,"🔎 Видео получено. Выбираю моменты и распознаю речь.")
@@ -707,9 +711,9 @@ def handle(u):
         if mode.startswith("upload_") and mode[7:] in ("ai","cut","banner","express","ai_express"): upload_link(chat,mode[7:]); return
         if mode=="setbanner": modes[chat]="banner"; show(chat,"banner")
         elif mode=="ai_express":
-            modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять моментов по главам и популярности (если доступны), иначе равномерно. Для своего файла — анализ звуковой активности. Нарезка примерно по 30 секунд без дополнительного перекодирования, без субтитров и вертикального кадрирования. Время скачивания зависит от площадки.",back(mode))
+            modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять моментов по главам и популярности (если доступны), иначе равномерно. Для своего файла — анализ звуковой активности. Пять фрагментов по 30 секунд, вертикальная обрезка 1080×1920 (9:16), без субтитров. Время скачивания зависит от площадки.",back(mode))
         elif mode=="express":
-            modes[chat]=mode; send(chat,"⚡ ЭКСПРЕСС\n\n5 фрагментов примерно по 30 секунд без перекодирования. Исходное разрешение и качество сохраняются. Субтитры и вертикальное кадрирование не добавляются. Точность границ зависит от ключевых кадров. Для максимальной скорости отправь MP4 с H.264/AAC. Время передачи файла и серверная нагрузка могут увеличить обработку.",back("express"))
+            modes[chat]=mode; send(chat,"⚡ ЭКСПРЕСС\n\n5 фрагментов по 30 секунд. Вертикальная обрезка 1080×1920 (9:16) без растягивания. Субтитры не добавляются, чтобы ускорить обработку. Для максимальной скорости отправь MP4 с H.264/AAC. Время передачи файла и серверная нагрузка могут увеличить обработку.",back("express"))
         elif mode in SCREENS: modes[chat]=mode; show(chat,mode)
         return
     m=u.get("message")
