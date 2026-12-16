@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.4.0"
+    assert client.get("/healthz").json["version"]=="2.5.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -66,3 +66,19 @@ for mode in ("home","ai","banner","cut"):
     im=Image.open(module.picture(mode))
     assert im.size==(1200,675)
 print("NEOPY artwork and link normalization tests passed")
+
+with tempfile.TemporaryDirectory() as tmp:
+    p=Path(tmp); source=p/"source.mp4"; output=p/"copy.mp4"
+    module.ff("-f","lavfi","-i","testsrc2=s=160x90:r=10","-t","35","-c:v","libx264","-preset","ultrafast","-threads","1","-g","10",source)
+    duration,w,h=module.copy_clip(source,2,output)
+    assert 29<=duration<=31 and (w,h)==(160,90)
+    delivered=[]
+    old_sendvideo,old_send=module.sendvideo,module.send
+    try:
+        module.sendvideo=lambda chat,path,caption: delivered.append((chat,caption,path.exists()))
+        module.send=lambda *args:None
+        module.render_batch(1,source,module.even(35),p,False,express=True)
+        assert len(delivered)==5 and all(x[2] for x in delivered)
+    finally:
+        module.sendvideo, module.send=old_sendvideo,old_send
+print("Express stream copy and five-clip pipeline tests passed")

@@ -3,6 +3,7 @@ from pathlib import Path
 from io import BytesIO
 from urllib.parse import urlparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from array import array
 import requests
 from flask import Flask, request, abort, Response, send_file
@@ -19,7 +20,7 @@ CHUNK_MAX=8*1024*1024
 UPLOAD_TTL=7200
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.4.0"
+VERSION="2.5.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -42,7 +43,9 @@ def menu():
     return {"inline_keyboard":[[{"text":"🤖 ИИ нарезка","callback_data":"ai"}],[{"text":"🎦 Баннер","callback_data":"banner"}],[{"text":"🎬 Нарезка","callback_data":"cut"}]]}
 def back(mode=""):
     rows=[]
-    if mode in ("ai","cut","banner"): rows.append([{"text":"📤 Загрузить большой файл","callback_data":"upload_"+mode}])
+    if mode in ("ai","cut","banner","express"): rows.append([{"text":"📤 Загрузить большой файл","callback_data":"upload_"+mode}])
+    if mode=="cut": rows.append([{"text":"⚡ Экспресс без перекодирования","callback_data":"express"}])
+    if mode=="express": rows.append([{"text":"🎬 Нарезка с субтитрами","callback_data":"cut"}])
     rows.append([{"text":"🏠 Главное меню","callback_data":"home"}])
     return {"inline_keyboard":rows}
 def send(chat,text,k=None):
@@ -74,7 +77,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 2.4",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 2.5",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -287,6 +290,21 @@ def even(dur):
 def smart(src,dur,audio):
     fallback=even(dur)
     if not audio or dur<150: return fallback
+    if dur>600:
+        # Bounded sampling avoids decoding hours of audio before the first clip.
+        scores=[]
+        for i in range(12):
+            start=(dur-30)*i/11
+            try:
+                raw=ff("-ss",start,"-i",src,"-t","5","-vn","-ac","1","-ar","4000","-f","s16le","pipe:1",timeout=30)
+                samples=array("h",raw[:len(raw)//2*2])[::16]
+                if samples: scores.append((math.sqrt(sum(x*x for x in samples)/len(samples)),start))
+            except RuntimeError: continue
+        selected=[]
+        for _,start in sorted(scores,reverse=True):
+            if all(abs(start-x)>=30 for x in selected): selected.append(start)
+            if len(selected)==5: return sorted(selected)
+        return fallback
     p=subprocess.Popen(["ffmpeg","-v","error","-nostdin","-threads","1","-i",str(src),"-vn","-ac","1","-ar","8000","-f","s16le","pipe:1"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
     energy=[]
     try:
@@ -407,7 +425,8 @@ def insert(chat,src,ad,folder):
     if (final_w,final_h)!=(w,h): raise RuntimeError("Контроль разрешения не пройден.")
     sendvideo(chat,output,f"✅ Реклама поверх основного кадра\n📐 {w}×{h} — исходное разрешение\n⏸ Пауза на {mid:.1f} с, реклама {ad_d:.1f} с.\n🎞 Высокое качество CRF 17. Оригинал продолжается после рекламы.")
 
-def render_one(chat,src,start,display_start,i,folder,audio):
+def encode_one(chat,src,start,display_start,i,folder,audio):
+    began=time.monotonic()
     send(chat,f"⚙️ Клип {i}/5 • тайм-код {int(display_start//60):02d}:{int(display_start%60):02d} • монтаж и субтитры…")
     sub=folder/f"clip{i}"; sub.mkdir()
     subtitle_error=False
@@ -420,7 +439,40 @@ def render_one(chat,src,start,display_start,i,folder,audio):
         if not srt: raise
         logging.warning("Subtitle rendering failed; retrying clip without subtitles"); srt=None; subtitle_error=True; clip(src,start,output,None)
     status="⚠️ Субтитры не удалось создать" if subtitle_error else ("💬 Русские субтитры" if srt else "🔇 Речь не обнаружена — субтитры отсутствуют")
-    sendvideo(chat,output,f"🎬 Клип {i}/5\n1080×1920 • 30 секунд\n{status}"); shutil.rmtree(sub)
+    logging.info("Clip %d encoded in %.2fs",i,time.monotonic()-began)
+    return output,f"🎬 Клип {i}/5\n1080×1920 • 30 секунд\n{status}",sub
+def deliver_one(chat,artifact):
+    output,caption,sub=artifact
+    began=time.monotonic()
+    sendvideo(chat,output,caption)
+    shutil.rmtree(sub)
+    logging.info("Clip delivered in %.2fs",time.monotonic()-began)
+def render_one(chat,src,start,display_start,i,folder,audio):
+    deliver_one(chat,encode_one(chat,src,start,display_start,i,folder,audio))
+def copy_clip(src,start,out):
+    ff("-ss",start,"-i",src,"-t","30","-map","0:v:0","-map","0:a:0?","-c","copy","-avoid_negative_ts","make_zero","-movflags","+faststart",out,timeout=120)
+    duration,_,w,h=probe(out)
+    if not 27.5<=duration<=34:
+        raise RuntimeError("У исходника слишком длинный интервал между ключевыми кадрами. Для точных 30 секунд используй обычную нарезку.")
+    return duration,w,h
+def encode_express(src,start,i,folder):
+    sub=folder/f"clip{i}"; sub.mkdir()
+    out=sub/f"clip-{i:02d}.mp4"
+    dur,w,h=copy_clip(src,start,out)
+    return out,f"⚡ Экспресс {i}/5\n{w}×{h} • {dur:.1f} с • Без перекодирования и субтитров",sub
+def render_batch(chat,src,starts,folder,audio,express=False):
+    # Single encoder plus one network uploader. Keep memory and disk bounded.
+    began=time.monotonic(); sent=0
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending=None
+        for i,start in enumerate(starts,1):
+            artifact=encode_express(src,start,i,folder) if express else encode_one(chat,src,start,start,i,folder,audio)
+            if pending is not None: pending.result(); sent+=1
+            pending=pool.submit(deliver_one,chat,artifact)
+        if pending is not None: pending.result(); sent+=1
+    elapsed=time.monotonic()-began
+    logging.info("Batch completed: mode=%s sent=%d elapsed=%.2fs","express" if express else "normal",sent,elapsed)
+    send(chat,f"✨ Готово! Все пять клипов отправлены.\n⏱ Монтаж и отправка: {elapsed:.1f} с (без загрузки исходника).",menu())
 def work(chat,mode,source,fid):
     with tempfile.TemporaryDirectory(prefix="clipstudio-") as tmp:
         folder=Path(tmp)
@@ -435,8 +487,7 @@ def work(chat,mode,source,fid):
                 send(chat,"🔄 Метаданные недоступны. Пробую обычную загрузку и проверку длительности файла.")
                 src=download_url(source,full)
                 dur,audio,_,_=probe(src)
-                for i,start in enumerate(smart(src,dur,audio),1): render_one(chat,src,start,start,i,folder,audio)
-                send(chat,"✨ Готово! Все пять клипов отправлены.",menu()); return
+                render_batch(chat,src,smart(src,dur,audio),folder,audio); return
             # For long videos try the range engine first to avoid downloading gigabytes.
             src=None
             if duration<=600:
@@ -469,11 +520,12 @@ def work(chat,mode,source,fid):
             if Path("/app/banner.mp4").exists(): shutil.copyfile("/app/banner.mp4",ad)
             else: raise RuntimeError("Встроенный рекламный файл отсутствует в сборке.")
             send(chat,"🎦 Вставляю рекламу ровно посередине…"); insert(chat,src,ad,folder); return
+        if mode=="express":
+            send(chat,"⚡ Видео получено. Копирую пять фрагментов без перекодирования…")
+            render_batch(chat,src,even(dur),folder,audio,express=True); return
         send(chat,"🔎 Видео получено. Выбираю моменты и распознаю речь.")
         starts=smart(src,dur,audio) if mode=="ai" else even(dur)
-        for i,start in enumerate(starts,1):
-            render_one(chat,src,start,start,i,folder,audio)
-        send(chat,"✨ Готово! Все пять клипов отправлены.",menu())
+        render_batch(chat,src,starts,folder,audio)
 
 def worker():
     while True:
@@ -589,8 +641,10 @@ def handle(u):
         chat=cb.get("message",{}).get("chat",{}).get("id")
         if not chat: return
         api("answerCallbackQuery",{"callback_query_id":cb["id"]}); mode=cb.get("data","home")
-        if mode.startswith("upload_") and mode[7:] in ("ai","cut","banner"): upload_link(chat,mode[7:]); return
+        if mode.startswith("upload_") and mode[7:] in ("ai","cut","banner","express"): upload_link(chat,mode[7:]); return
         if mode=="setbanner": modes[chat]="banner"; show(chat,"banner")
+        elif mode=="express":
+            modes[chat]=mode; send(chat,"⚡ ЭКСПРЕСС\n\n5 фрагментов примерно по 30 секунд без перекодирования. Исходное разрешение и качество сохраняются. Субтитры и вертикальное кадрирование не добавляются. Точность границ зависит от ключевых кадров. Для максимальной скорости отправь MP4 с H.264/AAC. Время передачи файла и серверная нагрузка могут увеличить обработку.",back("express"))
         elif mode in SCREENS: modes[chat]=mode; show(chat,mode)
         return
     m=u.get("message")
@@ -604,11 +658,11 @@ def handle(u):
         mime=video.get("mime_type","")
         if m.get("document") and mime and not mime.startswith("video/") and not str(video.get("file_name","")).lower().endswith(".mp4"): send(chat,"Пришли MP4."); return
         if video.get("file_size",0)>MAX:
-            if mode in ("ai","cut","banner"): upload_link(chat,mode)
+            if mode in ("ai","cut","banner","express"): upload_link(chat,mode)
             else: send(chat,"Выбери раздел и загрузку большого файла.",menu())
             return
         if mode=="banner" or mode=="setbanner": submit(chat,"banner",video["file_id"])
-        elif mode in ("ai","cut"): submit(chat,mode,video["file_id"])
+        elif mode in ("ai","cut","express"): submit(chat,mode,video["file_id"])
         else: send(chat,"Выбери «Нарезка» или «Баннер».",menu())
     elif text and mode=="ai":
         match=re.search(r"https?://[^\s<>]+",text)
