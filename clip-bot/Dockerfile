@@ -8,10 +8,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-de
 COPY --from=js-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=whisper-build /src/whisper/build/bin/whisper-cli /usr/local/bin/whisper-cli
 RUN mkdir -p /opt/whisper && curl -fsSL --retry 3 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin -o /opt/whisper/ggml-tiny.bin
-RUN pip install "flask>=3.1,<4" gunicorn requests pillow "yt-dlp[default]" deep-translator
+RUN pip install "flask>=3.1,<4" gunicorn requests requests-toolbelt pillow "yt-dlp[default]" deep-translator
 RUN node --version && yt-dlp --version && ffmpeg -version && whisper-cli --help >/dev/null 2>&1
 WORKDIR /app
-COPY app.py .
+COPY app.py banner.mp4 ./
 COPY smoke_test.py .
 RUN python -m py_compile app.py smoke_test.py && python smoke_test.py
 CMD ["gunicorn","--workers","1","--threads","4","--timeout","120","--bind","0.0.0.0:10000","app:app"]

@@ -13,6 +13,20 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.0.0"
+    assert client.get("/healthz").json["version"]=="2.1.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
+
+import app as module
+with tempfile.TemporaryDirectory() as tmp:
+    p=Path(tmp); src=p/"input.mp4"; ad=p/"small-ad.mp4"
+    module.ff("-f","lavfi","-i","testsrc2=size=320x240:rate=15","-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","2","-c:v","libx264","-threads","1","-c:a","aac",src)
+    module.ff("-f","lavfi","-i","color=c=red:s=160x90:r=15","-f","lavfi","-i","sine=frequency=880:sample_rate=48000","-t","1","-c:v","libx264","-threads","1","-c:a","aac",ad)
+    sent=[]
+    module.sendvideo=lambda chat,path,caption:sent.append(path)
+    module.insert(1,src,ad,p)
+    assert len(sent)==1
+    dur,audio,w,h=module.probe(sent[0])
+    assert (w,h)==(320,240) and 2.8<dur<3.3 and audio
+    assert 8<module.probe(Path("/app/banner.mp4"))[0]<10
+print("Overlay and embedded banner tests passed")
