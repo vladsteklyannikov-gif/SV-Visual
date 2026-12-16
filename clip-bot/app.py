@@ -18,10 +18,11 @@ PUBLIC=os.getenv("RENDER_EXTERNAL_URL","").rstrip("/")
 MAX=20*1024*1024
 UPLOAD_MAX=2*1024*1024*1024
 CHUNK_MAX=8*1024*1024
+CHUNK_DEFAULT=1024*1024
 UPLOAD_TTL=7200
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.9.0"
+VERSION="2.10.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -103,7 +104,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 2.9",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 2.10",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -587,15 +588,15 @@ def worker():
             if isinstance(src,dict): Path(src["path"]).unlink(missing_ok=True)
             with lock: busy.discard(chat)
             jobs.task_done()
-def submit(chat,mode,source,fid=None):
+def submit(chat,mode,source,fid=None,notify=True,keep_on_failure=False):
     accepted=False
     with lock:
         if chat in busy: result="⏳ Предыдущая задача ещё обрабатывается."
         else:
             try: jobs.put_nowait((chat,mode,source,fid)); busy.add(chat); accepted=True; result="✅ Задание принято. Бесплатный сервер обрабатывает один ролик за раз."
             except queue.Full: result="⏳ Очередь заполнена. Попробуй позже."
-    if not accepted and isinstance(source,dict): Path(source["path"]).unlink(missing_ok=True)
-    send(chat,result)
+    if not accepted and isinstance(source,dict) and not keep_on_failure: Path(source["path"]).unlink(missing_ok=True)
+    if notify: send(chat,result)
     return accepted
 def upload_link(chat,mode):
     if not PUBLIC: send(chat,"Загрузка через браузер пока недоступна.",back(mode)); return
@@ -610,65 +611,83 @@ def browser_upload(ticket):
     data=read_upload_ticket(ticket)
     if not data: return "Ссылка недействительна или истекла. Открой новую в Telegram.",410
     if request.method=="GET":
-        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.9</h1><p>Загрузить исходное видео</p><small>До 2 ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status"></p></main><script>
-const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=2147483648,CHUNK=8388608;
+        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.10</h1><p>Загрузить исходное видео</p><small>До 2 ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
+const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=2147483648;
 const uploadPath=location.pathname.replace(/\/+$/,'');
-async function state(){
-  const r=await fetch(uploadPath+'/status',{cache:'no-store'});
-  if(r.status===410||r.status===404)throw Object.assign(Error('Ссылка недействительна или истекла. Открой новую в Telegram.'),{fatal:true});
-  if(!r.ok)throw Error('Сервер временно недоступен. Повтори попытку.');
-  return r.json();
-}
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
+function http(method,path,body,onprogress){
+  return new Promise((resolve,reject)=>{
+    const x=new XMLHttpRequest();x.open(method,path,true);x.timeout=120000;
+    if(method==='POST')x.setRequestHeader('Content-Type','application/octet-stream');
+    if(onprogress)x.upload.onprogress=onprogress;
+    x.onload=()=>{
+      if(x.status>=200&&x.status<300){try{resolve(JSON.parse(x.responseText))}catch(e){reject(Error('Некорректный ответ сервера.'))}return}
+      const err=Error(x.status===410||x.status===404?'Ссылка недействительна или истекла.':(x.responseText.length<300?x.responseText:'Ошибка сервера HTTP '+x.status));
+      err.code=x.status;err.fatal=[400,404,410,413].includes(x.status);reject(err);
+    };
+    x.onerror=()=>reject(Error('Соединение прервано. Проверь интернет.'));
+    x.ontimeout=()=>reject(Error('Сервер не ответил. Повторяю передачу.'));
+    x.onabort=()=>reject(Error('Передача прервана.'));
+    x.send(body||null);
+  });
+}
+function state(){return http('GET',uploadPath+'/status?t='+Date.now(),null)}
+function progress(n,total){p.value=Math.min(100,n/total*100);s.textContent='Загрузка: '+p.value.toFixed(1)+'% • '+(n/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' МБ'}
+f.onchange=()=>{const v=f.files[0];p.value=0;s.textContent=v?'Выбрано '+(v.size/1048576).toFixed(1)+' МБ. Нажми «Загрузить и обработать».':'Выбери видео.'};
 b.onclick=async()=>{
   const v=f.files[0];if(!v||v.size<1||v.size>MAX){s.textContent='Выбери видео до 2 ГБ.';return}
-  b.disabled=true;f.disabled=true;
+  b.disabled=true;f.disabled=true;s.textContent='Подключаюсь к серверу…';
+  let completed=false;
   try{
     let st=await state(),offset=st.offset,failures=0;
-    if(st.complete){p.value=100;s.textContent='✅ Видео уже принято.';return}
-    if(st.total&&st.total!==v.size)throw Error('Выбран другой файл. Открой новую ссылку.');
-    while(true){
-      if(offset>=v.size){
-        st=await state();
-        if(st.complete){p.value=100;s.textContent='✅ Видео принято. Результат придёт в Telegram.';return}
-        if(st.offset>=v.size){s.textContent='Проверяю видео…';await wait(1500);if(++failures>20)throw Error('Проверка ещё не завершена. Повтори попытку.');continue}
-        offset=st.offset;
-      }
-      const end=Math.min(offset+CHUNK,v.size);
+    let chunk=Math.min(st.chunk_size||1048576,1048576);
+    if(st.total&&st.total!==v.size)throw Error('Размер выбранного файла отличается. Выбери прежний файл или открой новую ссылку.');
+    while(!st.complete){
       try{
-        const r=await fetch(uploadPath+'?offset='+offset+'&total='+v.size,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:v.slice(offset,end)});
-        if(!r.ok){
-          const msg=await r.text();
-          if(r.status===429||r.status===409||r.status>=500)throw Error(msg);
-          throw Object.assign(Error(msg),{fatal:true});
+        if(offset>=v.size){
+          s.textContent='Файл передан. Ставлю видео в очередь…';
+          st=await http('POST',uploadPath+'?finish=1',null);
+        }else{
+          const end=Math.min(offset+chunk,v.size),base=offset;
+          progress(offset,v.size);
+          st=await http('POST',uploadPath+'?offset='+offset+'&total='+v.size+'&length='+(end-offset),v.slice(offset,end),e=>progress(base+Math.min(e.loaded,end-base),v.size));
         }
-        const x=await r.json();offset=x.offset;failures=0;
-        if(x.complete){p.value=100;s.textContent='✅ Видео принято. Результат придёт в Telegram.';return}
+        offset=st.offset;failures=0;
       }catch(e){
-        if(e.fatal||++failures>4)throw e;
-        await wait(1500*failures);
+        if(e.code===413&&chunk>262144){chunk=Math.max(262144,Math.floor(chunk/2));e.fatal=false}
+        if(e.fatal||++failures>6)throw e;
+        s.textContent=e.message+' Повтор '+failures+'/6…';await wait(Math.min(10000,1000*failures));
         st=await state();
-        if(st.complete){p.value=100;s.textContent='✅ Видео уже принято.';return}
         if(st.total&&st.total!==v.size)throw Error('Размер файла изменился. Открой новую ссылку.');
         offset=st.offset;
       }
-      p.value=100*offset/v.size;s.textContent='Загружено '+Math.round(p.value)+'% ('+(offset/1048576).toFixed(1)+' МБ)';
     }
-  }catch(e){s.textContent=e.message+' — если ссылка действует, можно повторить загрузку.';b.disabled=false;f.disabled=false}
+    completed=true;p.value=100;s.textContent='✅ Видео принято сервером. Результат придёт в Telegram.';
+  }catch(e){s.textContent=e.message+' Если ссылка действует, нажми кнопку ещё раз для продолжения.'}
+  finally{if(!completed){b.disabled=false;f.disabled=false}}
 };
 </script></html>"""
         return Response(html,mimetype="text/html",headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY"})
-    try: offset=int(request.args.get("offset","-1")); total=int(request.args.get("total","0"))
-    except ValueError: return "Неверные параметры загрузки.",400
-    length=request.content_length or 0
-    if not 0<total<=UPLOAD_MAX or not 0<length<=CHUNK_MAX or offset<0 or offset+length>total: return "Некорректный размер. Максимум 2 ГБ, блок 8 МБ.",413
+    # Set this before accessing the request body, while keeping the webhook limit unchanged.
+    request.max_content_length=CHUNK_MAX
+    finishing=request.args.get("finish")=="1"
+    if not finishing:
+        try:
+            offset=int(request.args.get("offset","-1")); total=int(request.args.get("total","0"))
+            length=int(request.args.get("length",str(request.content_length or 0)))
+        except ValueError: return "Неверные параметры загрузки.",400
+        if request.content_length is not None and request.content_length!=length: return "Размер блока не совпадает.",400
+        if not 0<total<=UPLOAD_MAX or not 0<length<=CHUNK_MAX or offset<0 or offset+length>total: return "Некорректный размер. Максимум 2 ГБ, блок до 8 МБ.",413
     if not upload_slots.acquire(blocking=False): return "Другой блок загружается.",429
     try:
         chat,mode,expires=data
         with lock:
             st=partial_uploads.get(ticket)
-            if st and st.get("complete"): return {"offset":st["total"],"complete":True}
+            if st and st.get("complete"): return {"offset":st["total"],"total":st["total"],"complete":True}
+            if finishing and (not st or st["offset"]!=st["total"]): return "Файл ещё не загружен полностью.",409
             if chat in busy: return "Предыдущая задача активна.",409
+        if finishing: return finalize_upload(ticket,st,chat,mode)
+        with lock:
             if st is None:
                 if offset!=0: return "Сервер перезапустился; загрузка продолжится с начала.",409
                 if len(partial_uploads)>=100: return "Слишком много активных загрузок.",429
@@ -677,9 +696,10 @@ b.onclick=async()=>{
                 st={"path":path,"total":total,"offset":0,"complete":False,"expires":expires}; partial_uploads[ticket]=st
             if total!=st["total"]: return "Размер файла изменился.",409
             current=st["offset"]
-        if offset<current and offset+length<=current: return {"offset":current,"complete":False}
+        if offset<current and offset+length<=current:
+            if current==total: return finalize_upload(ticket,st,chat,mode)
+            return {"offset":current,"total":total,"complete":False}
         if offset!=current: return "Неверная позиция блока. Повтори загрузку.",409
-        request.max_content_length=CHUNK_MAX
         if shutil.disk_usage(tempfile.gettempdir()).free<length+DISK_RESERVE: return "На сервере закончилось место.",507
         received=0
         with open(st["path"],"r+b") as file:
@@ -690,29 +710,28 @@ b.onclick=async()=>{
                     if not block: break
                     file.write(block); received+=len(block)
                 if received!=length:
-                    file.truncate(current); return "Блок загружен не полностью.",503
+                    file.truncate(current); logging.warning("Upload chunk incomplete: received=%d expected=%d",received,length); return "Блок загружен не полностью.",503
             except Exception:
                 file.truncate(current); raise
         with lock: st["offset"]=current+received
-        if st["offset"]<total: return {"offset":st["offset"],"complete":False}
-        try: probe(st["path"])
-        except Exception:
-            with lock: partial_uploads.pop(ticket,None)
-            Path(st["path"]).unlink(missing_ok=True)
-            return "Файл не является поддерживаемым видео до 2 часов.",400
-        if not submit(chat,mode,{"path":st["path"]},None):
-            with lock: partial_uploads.pop(ticket,None)
-            return "Очередь занята. Создай новую ссылку.",429
-        with lock: st["complete"]=True
-        return {"offset":total,"complete":True}
+        if current==0: logging.info("Browser upload started: mode=%s bytes=%d",mode,total)
+        if st["offset"]<total: return {"offset":st["offset"],"total":total,"complete":False}
+        return finalize_upload(ticket,st,chat,mode)
     finally: upload_slots.release()
+def finalize_upload(ticket,st,chat,mode):
+    # No ffprobe or Telegram network call in the upload request. The worker validates the source.
+    if not submit(chat,mode,{"path":st["path"]},None,notify=False,keep_on_failure=True):
+        return "Очередь занята. Файл сохранён; повтори подтверждение.",429
+    with lock: st["complete"]=True
+    logging.info("Browser upload queued: mode=%s bytes=%d",mode,st["total"])
+    return {"offset":st["total"],"total":st["total"],"complete":True}
 @app.get("/upload/<ticket>/status",strict_slashes=False)
 def upload_status(ticket):
     if not read_upload_ticket(ticket): abort(410)
     with lock:
         st=partial_uploads.get(ticket)
-        if not st: return {"offset":0,"total":0,"complete":False}
-        return {"offset":st["offset"],"total":st["total"],"complete":st["complete"]}
+        if not st: return {"offset":0,"total":0,"complete":False,"chunk_size":CHUNK_DEFAULT}
+        return {"offset":st["offset"],"total":st["total"],"complete":st["complete"],"chunk_size":CHUNK_DEFAULT}
 
 def handle(u):
     cb=u.get("callback_query")

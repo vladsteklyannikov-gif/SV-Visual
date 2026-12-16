@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.9.0"
+    assert client.get("/healthz").json["version"]=="2.10.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -141,3 +141,25 @@ with patch.object(module,"video_metadata",return_value=({},1200)), patch.object(
     assert encode.call_count==5
     assert all(call.args[4] is True for call in encode.call_args_list)
 print("AI express range subtitle routing tests passed")
+
+with module.app.test_client() as client:
+    ticket=module.make_upload_ticket(998,"banner")
+    prefix="/upload/"+ticket
+    assert client.get(prefix+"/status").json["chunk_size"]==1048576
+    block=b"x"*(1024*1024+64)
+    total=len(block)+3
+    r=client.post(prefix+f"?offset=0&total={total}&length={len(block)}",data=block,content_type="application/octet-stream")
+    assert r.status_code==200 and r.json["offset"]==len(block)
+    with patch.object(module,"submit",side_effect=[False,True]) as submit:
+        r=client.post(prefix+f"?offset={len(block)}&total={total}&length=3",data=b"end",content_type="application/octet-stream")
+        assert r.status_code==429
+        assert client.get(prefix+"/status").json["offset"]==total
+        r=client.post(prefix+"?finish=1")
+        assert r.status_code==200 and r.json["complete"]
+        assert submit.call_args.kwargs=={"notify":False,"keep_on_failure":True}
+        assert client.post(prefix+"?finish=1").json["complete"]
+        assert submit.call_count==2
+        path=Path(module.partial_uploads.pop(ticket)["path"])
+        assert path.stat().st_size==total
+        path.unlink()
+print("Browser upload larger than 1 MiB, queue retry and idempotent completion tests passed")
