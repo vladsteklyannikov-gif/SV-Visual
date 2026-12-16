@@ -7,7 +7,7 @@ from array import array
 import requests
 from flask import Flask, request, abort, Response, send_file
 from requests_toolbelt.multipart.encoder import MultipartEncoder
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
 logging.basicConfig(level=logging.INFO)
 TOKEN=(os.getenv("BOT_TOKEN") or os.getenv("BOT-TOKEN") or "").strip()
 BASE="https://api.telegram.org/bot"+TOKEN
@@ -19,7 +19,9 @@ CHUNK_MAX=8*1024*1024
 UPLOAD_TTL=7200
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.3.0"
+VERSION="2.4.0"
+platform_cooldowns={}
+
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
 results={}
 
@@ -53,22 +55,66 @@ SCREENS={
 "banner":("BANNER LAB","РЕКЛАМНАЯ ПАУЗА","02",(255,76,115),(255,167,59),"🎦 БАННЕР | AD BREAK\n\n📥 Отправь основное видео. Реклама вставляется точно на отметке 50% длительности.\n⏸ Оригинал остановится, прозвучит реклама, затем основное видео продолжится.\n🔊 Звук оригинала и рекламы сохраняется.\n🎞 Пропорции исходного видео сохраняются.\n\n🎯 Реклама NEOPY уже встроена. Отправь только основное видео. Реклама появится поверх остановленного кадра по центру; исходное разрешение сохраняется."),
 "cut":("QUICK CUT","ВИДЕО В ПЯТЬ КЛИПОВ","03",(22,225,164),(34,139,255),"🎬 НАРЕЗКА | SHORTS FACTORY\n\n📥 Отправь видео или MP4-документ длительностью от 30 секунд до двух часов.\n✂️ Пять распределённых по времени роликов по 30 секунд.\n📱 1080×1920 • 9:16 • MP4 • 30 FPS.\n💬 Русские субтитры с распознаванием речи.\n📩 Пять отдельных видео прямо в чате.\n\n⚠️ Telegram ограничивает скачивание ботом файла до 20 МБ. Для больших видео нажми «Загрузить большой файл».")}
 def picture(mode):
-    a,b,n,c1,c2,_=SCREENS[mode]
-    im=Image.new("RGB",(960,540),(12,17,30)); d=ImageDraw.Draw(im)
-    for y in range(540):
-        t=y/540
-        d.line((0,y,960,y),fill=tuple(int(10+(v-10)*(0.12+0.12*t)) for v in c1))
-    for k in range(0,960,48): d.line((k,0,k,540),fill=(34,40,58))
-    for k in range(0,540,48): d.line((0,k,960,k),fill=(34,40,58))
-    d.rounded_rectangle((38,34,922,506),radius=32,outline=c1,width=3)
-    d.rounded_rectangle((72,70,260,116),radius=20,fill=c1)
-    d.text((92,80),"VIDEO LAB",font=ImageFont.truetype(FONT,24),fill=(9,16,24))
-    d.text((72,157),a,font=ImageFont.truetype(FONT,69),fill="white")
-    d.text((76,259),b,font=ImageFont.truetype(FONT,27),fill=c2)
-    d.text((76,394),"1080P  /  9:16  /  MP4",font=ImageFont.truetype(FONT,27),fill=(216,225,244))
-    d.rounded_rectangle((715,310,883,462),radius=32,fill=c2)
-    d.text((744,339),n,font=ImageFont.truetype(FONT,74),fill=(12,18,31))
-    f=BytesIO(); im.save(f,format="JPEG",quality=90); f.seek(0); return f
+    a,b,n,_,_,_=SCREENS[mode]
+    W,H=1200,675
+    im=Image.new("RGB",(W,H),(4,9,7))
+    glow=Image.new("RGB",(W,H),(0,0,0)); g=ImageDraw.Draw(glow)
+    g.ellipse((660,-240,1440,690),fill=(0,95,48))
+    g.ellipse((900,80,1300,520),fill=(36,210,100))
+    g.ellipse((-380,390,500,980),fill=(0,52,29))
+    im=ImageChops.add(im,glow.filter(ImageFilter.GaussianBlur(125)))
+    d=ImageDraw.Draw(im)
+    for x in range(0,W,60): d.line((x,0,x,H),fill=(13,40,28))
+    for y in range(0,H,60): d.line((0,y,W,y),fill=(13,40,28))
+    d.rounded_rectangle((36,32,1164,643),radius=40,outline=(31,101,64),width=2)
+    d.line((76,32,350,32),fill=(96,255,158),width=4)
+    d.rounded_rectangle((80,77,128,125),radius=12,fill=(107,255,144))
+    d.line([(92,113),(92,89),(115,113),(115,89)],fill=(5,25,13),width=5,joint="curve")
+    d.text((145,75),"NEOPY",font=ImageFont.truetype(FONT,43),fill=(223,255,233))
+    d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
+    d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
+    d.ellipse((1000,93,1011,104),fill=(99,255,145))
+    d.text((1021,89),"V 2.4",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
+    d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
+    d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
+    d.text((83,424),b,font=ImageFont.truetype(FONT,24),fill=(190,224,201))
+    labels={"home":("VIDEO TOOLS","2 GB","FULL HD"),"ai":("SMART CUT","5 × 30 SEC","RU SUBS"),"banner":("OVERLAY","HIGH QUALITY","ORIGINAL SIZE"),"cut":("9:16","1080P","RU SUBS")}
+    x=82
+    for label in labels[mode]:
+        font=ImageFont.truetype(FONT,16); w=int(d.textlength(label,font=font))+30
+        d.rounded_rectangle((x,490,x+w,531),radius=17,fill=(12,38,24),outline=(52,130,80))
+        d.text((x+15,502),label,font=font,fill=(146,251,174)); x+=w+12
+    d.rounded_rectangle((715,180,1118,552),radius=44,fill=(8,28,18),outline=(83,238,140),width=3)
+    d.rounded_rectangle((731,196,1102,536),radius=33,outline=(26,86,52),width=2)
+    green=(117,255,160); pale=(213,255,224)
+    if mode=="home":
+        d.rounded_rectangle((817,274,1015,435),radius=25,outline=green,width=8)
+        d.polygon([(890,307),(890,402),(964,354)],fill=green)
+    elif mode=="ai":
+        d.rounded_rectangle((842,279,990,427),radius=30,outline=green,width=7)
+        for z in range(3):
+            y=300+z*48
+            d.line((814,y,842,y),fill=pale,width=6); d.line((990,y,1018,y),fill=pale,width=6)
+        for z in range(3):
+            x=864+z*51
+            d.line((x,251,x,279),fill=pale,width=6); d.line((x,427,x,455),fill=pale,width=6)
+        d.text((873,310),"AI",font=ImageFont.truetype(FONT,65),fill=green)
+    elif mode=="banner":
+        d.rounded_rectangle((806,270,1026,430),radius=19,outline=pale,width=6)
+        d.rounded_rectangle((861,303,1010,397),radius=15,fill=(25,108,58),outline=green,width=5)
+        d.polygon([(916,321),(916,379),(960,350)],fill=green)
+    else:
+        d.rounded_rectangle((844,248,989,462),radius=20,outline=green,width=7)
+        for y in (303,355,407):
+            d.line((860,y,973,y),fill=(60,165,101),width=4)
+        d.line((808,398,1023,285),fill=pale,width=8)
+        d.ellipse((782,392,819,429),outline=pale,width=6)
+        d.ellipse((1014,260,1051,297),outline=pale,width=6)
+    d.text((763,505),"MODULE "+n,font=ImageFont.truetype(FONT,15),fill=(124,205,149))
+    d.text((83,593),"NEOPY  /  VIDEO WORKSPACE",font=ImageFont.truetype(FONT,16),fill=(91,152,112))
+    d.text((985,592),n+" / 03",font=ImageFont.truetype(FONT,16),fill=(91,152,112))
+    f=BytesIO(); im.save(f,format="JPEG",quality=95,subsampling=0); f.seek(0); return f
 def show(chat,mode):
     caption=SCREENS[mode][-1]; k=menu() if mode=="home" else back(mode)
     try: api("sendPhoto",{"chat_id":chat,"caption":caption,"reply_markup":json.dumps(k,ensure_ascii=False)},{"photo":("section.jpg",picture(mode),"image/jpeg")})
@@ -107,9 +153,24 @@ def download(fid,path):
 def allowed(url):
     try:
         p=urlparse(url); host=(p.hostname or "").lower()
-        return p.scheme in ("https","http") and not p.username and not p.password and any(host==x or host.endswith("."+x) for x in ("youtube.com","youtu.be","vk.com","vkvideo.ru","rutube.ru","vimeo.com","dailymotion.com","dai.ly","tiktok.com"))
+        return p.scheme in ("https","http") and not p.username and not p.password and any(host==x or host.endswith("."+x) for x in ("youtube.com","youtu.be","vk.com","vk.ru","vkvideo.ru","rutube.ru","vimeo.com","dailymotion.com","dai.ly","tiktok.com"))
     except ValueError: return False
 class PlatformAccessError(RuntimeError): pass
+def platform_key(url):
+    host=(urlparse(url).hostname or "").lower()
+    if host=="youtu.be" or host=="youtube.com" or host.endswith(".youtube.com"): return "youtube"
+    if any(host==x or host.endswith("."+x) for x in ("vk.com","vk.ru","vkvideo.ru")): return "vk"
+    return host
+def normalize_link(url):
+    from urllib.parse import parse_qs
+    p=urlparse(url); key=platform_key(url)
+    if key=="youtube":
+        video_id=None
+        if p.hostname=="youtu.be": video_id=p.path.strip("/").split("/")[0]
+        elif p.path=="/watch": video_id=parse_qs(p.query).get("v",[None])[0]
+        elif re.fullmatch(r"/(?:shorts|live|embed)/[^/]+/?",p.path): video_id=p.path.split("/")[2]
+        if video_id and re.fullmatch(r"[A-Za-z0-9_-]{11}",video_id): return "https://www.youtube.com/watch?v="+video_id
+    return url
 def ytdlp_common():
     return ["yt-dlp","--ignore-config","--no-playlist","--playlist-items","1","--no-progress","--restrict-filenames","--socket-timeout","25","--retries","2","--fragment-retries","2","--concurrent-fragments","1","--js-runtimes","node:/usr/local/bin/node"]
 def platform_error(s):
@@ -117,6 +178,10 @@ def platform_error(s):
     if any(x in low for x in ("sign in to confirm","not a bot","http error 403","http error 429","login required","private video","age-restricted","captcha","drm protected","geo-restricted","not available in your country")):
         raise PlatformAccessError("Площадка отклонила доступ с сервера или требует авторизацию. Загрузи разрешённый исходник через кнопку «Загрузить большой файл».")
 def ytdlp_call(args,url,timeout):
+    key=platform_key(url)
+    if platform_cooldowns.get(key,0)>time.monotonic():
+        raise PlatformAccessError("Площадка временно ограничила число запросов. Используй загрузку своего исходника; повторный запрос возможен после паузы.")
+    url=normalize_link(url)
     try:
         p=subprocess.run(ytdlp_common()+args+["--",url],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
     except subprocess.TimeoutExpired: raise RuntimeError("Превышено время загрузки.")
@@ -124,16 +189,18 @@ def ytdlp_call(args,url,timeout):
     safe=re.sub(r"https?://\S+","[url]",err[-2000:])
     if TOKEN: safe=safe.replace(TOKEN,"[redacted]")
     logging.info("yt-dlp rc=%s: %s",p.returncode,safe)
-    platform_error(err)
+    if p.returncode:
+        if "http error 429" in err.lower(): platform_cooldowns[key]=time.monotonic()+900
+        platform_error(err)
     return p
 def video_metadata(url):
     p=ytdlp_call(["--skip-download","--dump-single-json"],url,100)
-    if p.returncode: raise RuntimeError("Не удалось получить сведения о видео.")
+    if p.returncode: raise RuntimeError("Не удалось получить сведения о видео. Возможно, изменился формат страницы, или видео недоступно.")
     try:
         meta=json.loads(p.stdout)
         if meta.get("entries"): meta=next(x for x in meta["entries"] if x)
         duration=float(meta.get("duration") or 0)
-    except (ValueError,TypeError,StopIteration,KeyError): raise RuntimeError("Площадка не сообщила длительность видео.")
+    except (ValueError,TypeError,StopIteration,KeyError,AttributeError): raise RuntimeError("Площадка не сообщила длительность видео.")
     if meta.get("is_live") or not 30<=duration<=7200: raise RuntimeError("Поддерживаются записанные видео от 30 секунд до 2 часов.")
     logging.info("Video metadata: duration=%.1f formats=%d",duration,len(meta.get("formats") or []))
     return meta,duration
@@ -361,8 +428,15 @@ def work(chat,mode,source,fid):
             src=folder/"source.mp4"; shutil.move(source["path"],src)
         elif mode=="ai" and allowed(source):
             send(chat,"🌐 Проверяю ссылку и форматы видео…")
-            meta,duration=video_metadata(source)
             full=folder/"full"; full.mkdir()
+            try: meta,duration=video_metadata(source)
+            except PlatformAccessError: raise
+            except RuntimeError:
+                send(chat,"🔄 Метаданные недоступны. Пробую обычную загрузку и проверку длительности файла.")
+                src=download_url(source,full)
+                dur,audio,_,_=probe(src)
+                for i,start in enumerate(smart(src,dur,audio),1): render_one(chat,src,start,start,i,folder,audio)
+                send(chat,"✨ Готово! Все пять клипов отправлены.",menu()); return
             # For long videos try the range engine first to avoid downloading gigabytes.
             src=None
             if duration<=600:
@@ -407,7 +481,8 @@ def worker():
         try: work(chat,mode,src,fid)
         except Exception as e:
             logging.warning("Job failed (%s): %s",mode,str(e)[:250] if isinstance(e,RuntimeError) else type(e).__name__)
-            try: send(chat,"⚠️ "+(str(e) if isinstance(e,RuntimeError) else "Обработка не завершилась. Попробуй другой ролик."),back(mode))
+            try:
+                send(chat,"⚠️ "+(str(e) if isinstance(e,RuntimeError) else "Обработка не завершилась. Попробуй другой ролик."),back(mode))
             except Exception: pass
         finally:
             if isinstance(src,dict): Path(src["path"]).unlink(missing_ok=True)

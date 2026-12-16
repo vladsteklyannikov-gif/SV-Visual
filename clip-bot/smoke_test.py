@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.3.0"
+    assert client.get("/healthz").json["version"]=="2.4.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -57,3 +57,12 @@ with tempfile.TemporaryDirectory() as tmp:
     proc=subprocess.CompletedProcess([],0,stdout=(__import__("json").dumps(str(video))+"\n").encode(),stderr=b"")
     assert module.downloaded_path(proc,p)==video
 print("Section selection and final media path tests passed")
+
+assert module.normalize_link("https://youtu.be/0vvI_H0_YhE?si=test")=="https://www.youtube.com/watch?v=0vvI_H0_YhE"
+assert module.normalize_link("https://www.youtube.com/shorts/0vvI_H0_YhE")=="https://www.youtube.com/watch?v=0vvI_H0_YhE"
+assert module.allowed("https://vk.ru/video-1_2")
+from PIL import Image
+for mode in ("home","ai","banner","cut"):
+    im=Image.open(module.picture(mode))
+    assert im.size==(1200,675)
+print("NEOPY artwork and link normalization tests passed")

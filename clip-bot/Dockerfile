@@ -9,6 +9,8 @@ COPY --from=js-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=whisper-build /src/whisper/build/bin/whisper-cli /usr/local/bin/whisper-cli
 RUN mkdir -p /opt/whisper && curl -fsSL --retry 3 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin -o /opt/whisper/ggml-tiny.bin
 RUN pip install "flask>=3.1,<4" gunicorn requests requests-toolbelt pillow "yt-dlp[default]" deep-translator
+COPY patch_vk.py /tmp/patch_vk.py
+RUN python /tmp/patch_vk.py
 RUN node --version && yt-dlp --version && ffmpeg -version && whisper-cli --help >/dev/null 2>&1
 WORKDIR /app
 COPY app.py banner.mp4 ./
