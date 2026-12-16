@@ -8,7 +8,7 @@ import requests
 from flask import Flask, request, abort
 from PIL import Image, ImageDraw, ImageFont
 logging.basicConfig(level=logging.INFO)
-TOKEN=os.environ["BOT_TOKEN"]
+TOKEN=os.getenv("BOT_TOKEN","")
 BASE="https://api.telegram.org/bot"+TOKEN
 SECRET=hmac.new(TOKEN.encode(),b"clipstudio-hook",hashlib.sha256).hexdigest()
 PUBLIC=os.getenv("RENDER_EXTERNAL_URL","").rstrip("/")
@@ -256,9 +256,10 @@ def update_worker():
         finally: updates.task_done()
 @app.get("/")
 @app.get("/healthz")
-def health(): return {"status":"ok","queue":jobs.qsize()}
+def health(): return {"status":"ok","telegram_configured":bool(TOKEN),"queue":jobs.qsize()}
 @app.post("/telegram")
 def webhook():
+    if not TOKEN: abort(503)
     if not hmac.compare_digest(request.headers.get("X-Telegram-Bot-Api-Secret-Token",""),SECRET): abort(403)
     u=request.get_json(silent=True)
     if not isinstance(u,dict): abort(400)
@@ -281,4 +282,5 @@ def register():
     logging.error("Unable to register webhook")
 threading.Thread(target=update_worker,daemon=True).start()
 threading.Thread(target=worker,daemon=True).start()
-threading.Thread(target=register,daemon=True).start()
+if TOKEN: threading.Thread(target=register,daemon=True).start()
+else: logging.warning("BOT_TOKEN is not configured; Telegram integration disabled.")
