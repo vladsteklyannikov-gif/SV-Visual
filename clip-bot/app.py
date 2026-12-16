@@ -1,0 +1,284 @@
+import os, json, time, hmac, hashlib, subprocess, tempfile, shutil, threading, queue, re, math, logging
+from pathlib import Path
+from io import BytesIO
+from urllib.parse import urlparse
+from collections import deque
+from array import array
+import requests
+from flask import Flask, request, abort
+from PIL import Image, ImageDraw, ImageFont
+logging.basicConfig(level=logging.INFO)
+TOKEN=os.environ["BOT_TOKEN"]
+BASE="https://api.telegram.org/bot"+TOKEN
+SECRET=hmac.new(TOKEN.encode(),b"clipstudio-hook",hashlib.sha256).hexdigest()
+PUBLIC=os.getenv("RENDER_EXTERNAL_URL","").rstrip("/")
+MAX=20*1024*1024
+app=Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"]=1024*1024
+jobs=queue.Queue(3); updates=queue.Queue(100)
+modes={}; banners={}; busy=set(); seen=set(); order=deque(); lock=threading.Lock()
+FONT="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+def api(method,data=None,files=None):
+    try:
+        r=requests.post(BASE+"/"+method,data=data or {},files=files,timeout=(15,180)).json()
+    except Exception: raise RuntimeError("Telegram недоступен.")
+    if not r.get("ok"): raise RuntimeError("Telegram: "+str(r.get("description","ошибка"))[:180])
+    return r["result"]
+def menu():
+    return {"inline_keyboard":[[{"text":"🤖 ИИ нарезка","callback_data":"ai"}],[{"text":"🎦 Баннер","callback_data":"banner"}],[{"text":"🎬 Нарезка","callback_data":"cut"}]]}
+def back(mode=""):
+    rows=[]
+    if mode=="banner": rows.append([{"text":"📎 Загрузить рекламный ролик","callback_data":"setbanner"}])
+    rows.append([{"text":"🏠 Главное меню","callback_data":"home"}])
+    return {"inline_keyboard":rows}
+def send(chat,text,k=None):
+    d={"chat_id":chat,"text":text}
+    if k: d["reply_markup"]=json.dumps(k,ensure_ascii=False)
+    return api("sendMessage",d)
+SCREENS={
+"home":("CLIP STUDIO","ТВОЯ ВИДЕОСТУДИЯ","00",(60,190,255),(145,85,255),"⚡ CLIP STUDIO | VIDEO LAB\n\nТвоя монтажная студия прямо в Telegram!\n\n🤖 ИИ нарезка — видео по ссылке, автоматический отбор активных моментов.\n🎦 Баннер — рекламная пауза ровно в середине видео.\n🎬 Нарезка — пять вертикальных клипов с субтитрами.\n\n✨ Full HD • 9:16 • MP4\n👇 Выбери инструмент:"),
+"ai":("AI CLIPS","ИНТЕЛЛЕКТУАЛЬНАЯ НАРЕЗКА","01",(145,85,255),(35,223,236),"🤖 ИИ НАРЕЗКА | SMART CUT\n\n🔗 Отправь ссылку YouTube, VK Видео, Rutube, Vimeo или другой поддерживаемой площадки.\n⚡ Автоматический отбор активных фрагментов по звуковой активности.\n📱 5 клипов × 30 секунд • 1080×1920 • MP4.\n💬 Whisper распознаёт речь. Для иностранной речи выполняется перевод на русский через внешний сервис при его доступности.\n📩 Получи клипы в этот чат по очереди.\n\n⚠️ От 30 секунд до 2 часов. Загружай только видео, на обработку которых имеешь права. Некоторые площадки блокируют загрузку."),
+"banner":("BANNER LAB","РЕКЛАМНАЯ ПАУЗА","02",(255,76,115),(255,167,59),"🎦 БАННЕР | AD BREAK\n\n📥 Отправь основное видео. Реклама вставляется точно на отметке 50% длительности.\n⏸ Оригинал остановится, прозвучит реклама, затем основное видео продолжится.\n🔊 Звук оригинала и рекламы сохраняется.\n🎞 Пропорции исходного видео сохраняются.\n\n📎 Если баннер не установлен, нажми кнопку загрузки и отправь рекламный MP4. Затем отправь основное видео."),
+"cut":("QUICK CUT","ВИДЕО В ПЯТЬ КЛИПОВ","03",(22,225,164),(34,139,255),"🎬 НАРЕЗКА | SHORTS FACTORY\n\n📥 Отправь видео или MP4-документ длительностью от 30 секунд до двух часов.\n✂️ Пять распределённых по времени роликов по 30 секунд.\n📱 1080×1920 • 9:16 • MP4 • 30 FPS.\n💬 Русские субтитры с распознаванием речи.\n📩 Пять отдельных видео прямо в чате.\n\n⚠️ Telegram ограничивает скачивание ботом файла до 20 МБ. Для больших видео используй поддерживаемую ссылку.")}
+def picture(mode):
+    a,b,n,c1,c2,_=SCREENS[mode]
+    im=Image.new("RGB",(960,540),(12,17,30)); d=ImageDraw.Draw(im)
+    for y in range(540):
+        t=y/540
+        d.line((0,y,960,y),fill=tuple(int(10+(v-10)*(0.12+0.12*t)) for v in c1))
+    for k in range(0,960,48): d.line((k,0,k,540),fill=(34,40,58))
+    for k in range(0,540,48): d.line((0,k,960,k),fill=(34,40,58))
+    d.rounded_rectangle((38,34,922,506),radius=32,outline=c1,width=3)
+    d.rounded_rectangle((72,70,260,116),radius=20,fill=c1)
+    d.text((92,80),"VIDEO LAB",font=ImageFont.truetype(FONT,24),fill=(9,16,24))
+    d.text((72,157),a,font=ImageFont.truetype(FONT,69),fill="white")
+    d.text((76,259),b,font=ImageFont.truetype(FONT,27),fill=c2)
+    d.text((76,394),"1080P  /  9:16  /  MP4",font=ImageFont.truetype(FONT,27),fill=(216,225,244))
+    d.rounded_rectangle((715,310,883,462),radius=32,fill=c2)
+    d.text((744,339),n,font=ImageFont.truetype(FONT,74),fill=(12,18,31))
+    f=BytesIO(); im.save(f,format="JPEG",quality=90); f.seek(0); return f
+def show(chat,mode):
+    caption=SCREENS[mode][-1]; k=menu() if mode=="home" else back(mode)
+    try: api("sendPhoto",{"chat_id":chat,"caption":caption,"reply_markup":json.dumps(k,ensure_ascii=False)},{"photo":("section.jpg",picture(mode),"image/jpeg")})
+    except RuntimeError: send(chat,caption,k)
+def run(cmd,timeout=900):
+    try: p=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
+    except subprocess.TimeoutExpired: raise RuntimeError("Превышено время обработки. Попробуй короткое видео.")
+    if p.returncode:
+        logging.warning("Media subprocess %s failed: %s",Path(cmd[0]).name,p.returncode)
+        raise RuntimeError("Не удалось обработать медиа. Попробуй другой MP4 или ссылку.")
+    return p.stdout
+def ff(*args,timeout=900):
+    return run(["ffmpeg","-v","error","-nostdin","-y","-threads","1","-filter_threads","1",*map(str,args)],timeout)
+def probe(path):
+    p=json.loads(run(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(path)],60))
+    v=next((x for x in p["streams"] if x.get("codec_type")=="video" and not x.get("disposition",{}).get("attached_pic")),None)
+    if not v: raise RuntimeError("Нет видеодорожки.")
+    dur=float(p["format"].get("duration",v.get("duration",0)))
+    if not math.isfinite(dur) or not 0<dur<=7201: raise RuntimeError("Видео должно быть не длиннее двух часов.")
+    return dur,any(x.get("codec_type")=="audio" for x in p["streams"]),int(v["width"]),int(v["height"])
+def download(fid,path):
+    info=api("getFile",{"file_id":fid})
+    if info.get("file_size",0)>MAX: raise RuntimeError("Файл больше 20 МБ.")
+    try:
+        with requests.get("https://api.telegram.org/file/bot"+TOKEN+"/"+info["file_path"],stream=True,timeout=(15,120)) as r:
+            r.raise_for_status(); n=0
+            with open(path,"wb") as f:
+                for block in r.iter_content(65536):
+                    n+=len(block)
+                    if n>MAX: raise RuntimeError("Файл больше 20 МБ.")
+                    f.write(block)
+    except requests.RequestException: raise RuntimeError("Не удалось скачать видео.")
+def allowed(url):
+    try:
+        p=urlparse(url); host=(p.hostname or "").lower()
+        return p.scheme in ("https","http") and not p.username and not p.password and any(host==x or host.endswith("."+x) for x in ("youtube.com","youtu.be","vk.com","vkvideo.ru","rutube.ru","vimeo.com","dailymotion.com","dai.ly","tiktok.com"))
+    except ValueError: return False
+def download_url(url,folder):
+    if not allowed(url): raise RuntimeError("Отправь ссылку на поддерживаемую площадку.")
+    try: run(["yt-dlp","--no-playlist","--no-progress","--restrict-filenames","--socket-timeout","30","--retries","2","--max-filesize","180M","--match-filter","duration >= 30 & duration <= 7200","-f","bv*[height<=720]+ba/b[height<=720]/b","--merge-output-format","mp4","-o",str(folder/"source.%(ext)s"),"--",url],600)
+    except RuntimeError: raise RuntimeError("Площадка заблокировала скачивание, видео недоступно или слишком большое.")
+    files=[p for p in folder.glob("source.*") if p.suffix not in (".part",".ytdl")]
+    if not files: raise RuntimeError("Видео не скачано.")
+    return max(files,key=lambda p:p.stat().st_size)
+def even(dur):
+    if dur<30: raise RuntimeError("Для 30-секундных клипов исходник должен быть не короче 30 секунд.")
+    return [round((dur-30)*i/4,3) for i in range(5)]
+def smart(src,dur,audio):
+    fallback=even(dur)
+    if not audio or dur<150: return fallback
+    p=subprocess.Popen(["ffmpeg","-v","error","-nostdin","-threads","1","-i",str(src),"-vn","-ac","1","-ar","8000","-f","s16le","pipe:1"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    energy=[]
+    try:
+        while len(energy)<int(dur)+2:
+            block=p.stdout.read(16000)
+            if not block: break
+            samples=array("h",block[:len(block)//2*2])[::20]
+            if samples: energy.append(math.sqrt(sum(x*x for x in samples)/len(samples)))
+    finally:
+        if p.poll() is None: p.terminate()
+        try: p.wait(timeout=10)
+        except subprocess.TimeoutExpired: p.kill()
+    ranks=[]
+    for s in range(0,min(len(energy)-29,int(dur-30)+1),5):
+        e=energy[s:s+30]
+        ranks.append((sum(x>300 for x in e)/30*3+math.log1p(sum(e)/30)/5,s))
+    selected=[]
+    for _,s in sorted(ranks,reverse=True):
+        if all(abs(s-x)>=30 for x in selected): selected.append(float(s))
+        if len(selected)==5: break
+    return sorted(selected) if len(selected)==5 else fallback
+def tc(ms):
+    h,ms=divmod(max(0,int(ms)),3600000); m,ms=divmod(ms,60000); s,ms=divmod(ms,1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+def subs(src,start,folder,audio):
+    if not audio: return None
+    wav=folder/"speech.wav"
+    ff("-ss",start,"-i",src,"-t","30","-vn","-ar","16000","-ac","1","-c:a","pcm_s16le",wav,timeout=120)
+    out=folder/"recognized"
+    run(["whisper-cli","-m","/opt/whisper/ggml-tiny.bin","-f",str(wav),"-l","auto","-t","1","-oj","-of",str(out),"-np"],600)
+    doc=json.loads((folder/"recognized.json").read_text())
+    lang=doc.get("result",{}).get("language","ru"); rows=[]
+    for item in doc.get("transcription",[]):
+        text=" ".join(item.get("text","").split()).strip(); off=item.get("offsets",{})
+        if not text or not off or re.fullmatch(r"\[.*\]|\(.*\)",text): continue
+        if lang not in ("ru","russian"):
+            try:
+                from deep_translator import GoogleTranslator
+                text=GoogleTranslator(source="auto",target="ru").translate(text)
+            except Exception: raise RuntimeError("Перевод субтитров недоступен. Попробуй русскоязычный исходник.")
+        if text:
+            import textwrap
+            rows.append((off["from"],min(off["to"],30000),"\n".join(textwrap.wrap(text,32))))
+    if not rows: return None
+    srt=folder/"subs.srt"
+    srt.write_text("\n\n".join(f"{i}\n{tc(a)} --> {tc(b)}\n{txt}" for i,(a,b,txt) in enumerate(rows,1)),encoding="utf-8")
+    return srt
+def clip(src,start,out,srt):
+    vf="crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)',scale=1080:1920:flags=fast_bilinear,setsar=1,fps=30"
+    if srt: vf+=",subtitles="+str(srt)+":force_style='FontName=DejaVu Sans,FontSize=17,PrimaryColour=&H00FFFFFF,OutlineColour=&H00101010,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=30,Bold=1'"
+    ff("-ss",start,"-i",src,"-t","30","-map","0:v:0","-map","0:a:0?","-vf",vf,"-c:v","libx264","-threads","1","-preset","ultrafast","-pix_fmt","yuv420p","-b:v","2300k","-maxrate","2800k","-bufsize","5600k","-c:a","aac","-b:a","96k","-movflags","+faststart",out)
+def sendvideo(chat,path,caption):
+    if path.stat().st_size>49*1024*1024: raise RuntimeError("Результат превышает лимит Telegram 50 МБ.")
+    with open(path,"rb") as f: api("sendVideo",{"chat_id":chat,"caption":caption,"supports_streaming":"true"},{"video":(path.name,f,"video/mp4")})
+def normalize(src,start,length,out,w,h,audio,br):
+    vf=f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30"
+    args=["-ss",str(start),"-i",str(src)]
+    if not audio: args+=["-f","lavfi","-i","anullsrc=r=44100:cl=stereo"]
+    args+=["-t",str(length),"-map","0:v:0","-map","0:a:0" if audio else "1:a:0","-vf",vf,"-c:v","libx264","-threads","1","-preset","ultrafast","-pix_fmt","yuv420p","-b:v",str(br)+"k","-maxrate",str(br)+"k","-bufsize",str(br*2)+"k","-c:a","aac","-ar","44100","-ac","2","-b:a","96k",str(out)]
+    ff(*args)
+def insert(chat,src,ad,folder):
+    dur,audio,w,h=probe(src); ad_d,ad_a,_,_=probe(ad)
+    factor=min(1,1920/max(w,h)); w=max(2,int(w*factor)//2*2); h=max(2,int(h*factor)//2*2)
+    br=min(2400,int(42*1024*1024*8/(dur+ad_d)/1000)-110)
+    if br<180: raise RuntimeError("Видео слишком длинное для отправки результата в Telegram.")
+    mid=dur/2
+    for name,p,s,l,au in [("first",src,0,mid,audio),("ad",ad,0,ad_d,ad_a),("last",src,mid,dur-mid,audio)]: normalize(p,s,l,folder/(name+".mp4"),w,h,au,br)
+    lst=folder/"concat.txt"; lst.write_text("file 'first.mp4'\nfile 'ad.mp4'\nfile 'last.mp4'\n")
+    output=folder/"banner-result.mp4"; ff("-f","concat","-safe","0","-i",lst,"-c","copy","-movflags","+faststart",output)
+    sendvideo(chat,output,f"✅ Реклама вставлена на {mid:.1f} с. Длительность рекламы: {ad_d:.1f} с.")
+def work(chat,mode,source,fid):
+    with tempfile.TemporaryDirectory(prefix="clipstudio-") as tmp:
+        folder=Path(tmp)
+        if mode=="ai": src=download_url(source,folder)
+        else: src=folder/"source.mp4"; download(source,src)
+        dur,audio,_,_=probe(src)
+        if mode=="banner":
+            ad=folder/"banner.mp4"
+            if fid: download(fid,ad)
+            elif Path("/app/banner.mp4").exists(): shutil.copyfile("/app/banner.mp4",ad)
+            else: raise RuntimeError("Сначала загрузи рекламный ролик.")
+            send(chat,"🎦 Вставляю рекламу ровно посередине…"); insert(chat,src,ad,folder); return
+        send(chat,"🔎 Видео получено. Выбираю моменты и распознаю речь.")
+        starts=smart(src,dur,audio) if mode=="ai" else even(dur)
+        for i,start in enumerate(starts,1):
+            send(chat,f"⚙️ Клип {i}/5 • тайм-код {int(start//60):02d}:{int(start%60):02d} • монтаж и субтитры…")
+            sub=folder/f"clip{i}"; sub.mkdir()
+            srt=subs(src,start,sub,audio); output=sub/f"clip-{i:02d}.mp4"; clip(src,start,output,srt)
+            status="💬 Русские субтитры" if srt else "🔇 Речь не обнаружена — субтитры отсутствуют"
+            sendvideo(chat,output,f"🎬 Клип {i}/5\n1080×1920 • 30 секунд\n{status}"); shutil.rmtree(sub)
+        send(chat,"✨ Готово! Все пять клипов отправлены.",menu())
+def worker():
+    while True:
+        chat,mode,src,fid=jobs.get()
+        try: work(chat,mode,src,fid)
+        except Exception as e:
+            logging.warning("Job failed: %s",type(e).__name__)
+            try: send(chat,"⚠️ "+(str(e) if isinstance(e,RuntimeError) else "Обработка не завершилась. Попробуй другой ролик."),menu())
+            except Exception: pass
+        finally:
+            with lock: busy.discard(chat)
+            jobs.task_done()
+def submit(chat,mode,source,fid=None):
+    with lock:
+        if chat in busy: result="⏳ Предыдущая задача ещё обрабатывается."
+        else:
+            try: jobs.put_nowait((chat,mode,source,fid)); busy.add(chat); result="✅ Задание принято. Бесплатный сервер обрабатывает один ролик за раз."
+            except queue.Full: result="⏳ Очередь заполнена. Попробуй позже."
+    send(chat,result)
+def handle(u):
+    cb=u.get("callback_query")
+    if cb:
+        chat=cb.get("message",{}).get("chat",{}).get("id")
+        if not chat: return
+        api("answerCallbackQuery",{"callback_query_id":cb["id"]}); mode=cb.get("data","home")
+        if mode=="setbanner": modes[chat]=mode; send(chat,"📎 Отправь рекламный MP4 до 20 МБ.",back())
+        elif mode in SCREENS: modes[chat]=mode; show(chat,mode)
+        return
+    m=u.get("message")
+    if not m or m.get("chat",{}).get("type")!="private": return
+    chat=m["chat"]["id"]; text=(m.get("text") or "").strip()
+    if text.startswith("/start") or text=="/menu": modes[chat]="home"; show(chat,"home"); return
+    if text=="/setbanner": modes[chat]="setbanner"; send(chat,"📎 Отправь рекламный MP4 до 20 МБ.",back()); return
+    if text=="/help": send(chat,"/start — меню\n/setbanner — загрузка рекламного видео\n\nВидео до 20 МБ — Баннер или Нарезка. Ссылки — ИИ нарезка.",menu()); return
+    mode=modes.get(chat,"home"); video=m.get("video") or m.get("document")
+    if video:
+        mime=video.get("mime_type","")
+        if m.get("document") and mime and not mime.startswith("video/") and not str(video.get("file_name","")).lower().endswith(".mp4"): send(chat,"Пришли MP4."); return
+        if video.get("file_size",0)>MAX: send(chat,"⚠️ Telegram Bot API не позволяет скачать файл больше 20 МБ. Используй ссылку на своё видео.",menu()); return
+        if mode=="setbanner":
+            banners[chat]=video["file_id"]; modes[chat]="banner"; send(chat,"✅ Реклама сохранена на текущий сеанс. Теперь отправь основное видео.",back("banner"))
+        elif mode=="banner":
+            fid=banners.get(chat,os.getenv("BANNER_FILE_ID",""))
+            if not fid and not Path("/app/banner.mp4").exists(): send(chat,"Сначала нажми «Загрузить рекламный ролик».",back("banner"))
+            else: submit(chat,"banner",video["file_id"],fid)
+        elif mode=="cut": submit(chat,"cut",video["file_id"])
+        else: send(chat,"Выбери «Нарезка» или «Баннер».",menu())
+    elif text and mode=="ai":
+        if allowed(text): submit(chat,"ai",text)
+        else: send(chat,"🔗 Отправь ссылку на поддерживаемую площадку.",back())
+    else: send(chat,"Выбери инструмент в меню.",menu())
+def update_worker():
+    while True:
+        u=updates.get()
+        try: handle(u)
+        except Exception as e: logging.warning("Update failed: %s",type(e).__name__)
+        finally: updates.task_done()
+@app.get("/")
+@app.get("/healthz")
+def health(): return {"status":"ok","queue":jobs.qsize()}
+@app.post("/telegram")
+def webhook():
+    if not hmac.compare_digest(request.headers.get("X-Telegram-Bot-Api-Secret-Token",""),SECRET): abort(403)
+    u=request.get_json(silent=True)
+    if not isinstance(u,dict): abort(400)
+    uid=u.get("update_id")
+    with lock:
+        if uid in seen: return "OK"
+        try: updates.put_nowait(u)
+        except queue.Full: return "busy",503
+        seen.add(uid); order.append(uid)
+        if len(order)>512: seen.discard(order.popleft())
+    return "OK"
+def register():
+    if not PUBLIC: logging.error("Missing RENDER_EXTERNAL_URL"); return
+    for _ in range(6):
+        try:
+            api("setMyCommands",{"commands":json.dumps([{"command":"start","description":"Главное меню"},{"command":"menu","description":"Три инструмента"},{"command":"setbanner","description":"Загрузить баннер"},{"command":"help","description":"Помощь"}],ensure_ascii=False)})
+            api("setWebhook",{"url":PUBLIC+"/telegram","secret_token":SECRET,"allowed_updates":json.dumps(["message","callback_query"]),"max_connections":"2"})
+            logging.info("Telegram webhook registered"); return
+        except Exception as e: logging.warning("Webhook setup failed: %s",type(e).__name__); time.sleep(10)
+    logging.error("Unable to register webhook")
+threading.Thread(target=update_worker,daemon=True).start()
+threading.Thread(target=worker,daemon=True).start()
+threading.Thread(target=register,daemon=True).start()
