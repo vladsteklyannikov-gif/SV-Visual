@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.1.0"
+    assert client.get("/healthz").json["version"]=="2.2.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -30,3 +30,17 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (w,h)==(320,240) and 2.8<dur<3.3 and audio
     assert 8<module.probe(Path("/app/banner.mp4"))[0]<10
 print("Overlay and embedded banner tests passed")
+
+with module.app.test_client() as client:
+    assert client.get("/healthz").json["upload_max_bytes"]==2147483648
+    import time
+    module.tickets["test-chunk"]=(987,"cut",time.time()+120)
+    assert client.get("/upload/test-chunk/status").json["offset"]==0
+    assert client.post("/upload/test-chunk?offset=0&total=2147483649",data=b"abc").status_code==413
+    response=client.post("/upload/test-chunk?offset=0&total=6",data=b"abc")
+    assert response.status_code==200 and response.json["offset"]==3
+    assert client.post("/upload/test-chunk?offset=0&total=6",data=b"abc").json["offset"]==3
+    assert client.get("/upload/test-chunk/status").json["offset"]==3
+    Path(module.partial_uploads.pop("test-chunk")["path"]).unlink()
+    module.tickets.pop("test-chunk")
+print("2 GiB chunk upload tests passed")
