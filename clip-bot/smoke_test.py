@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.2.0"
+    assert client.get("/healthz").json["version"]=="2.3.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -44,3 +44,16 @@ with module.app.test_client() as client:
     Path(module.partial_uploads.pop("test-chunk")["path"]).unlink()
     module.tickets.pop("test-chunk")
 print("2 GiB chunk upload tests passed")
+
+assert module.section_starts({},150)==[0,30,60,90,120]
+assert module.section_starts({"heatmap":[{"start_time":s,"end_time":s+30,"value":1} for s in (10,50,90,130,170)]},220)==[10,50,90,130,170]
+try:
+    module.platform_error("HTTP Error 403")
+except module.PlatformAccessError: pass
+else: raise AssertionError("Access denial not classified")
+with tempfile.TemporaryDirectory() as tmp:
+    p=Path(tmp); video=p/"merged.mkv"
+    module.ff("-f","lavfi","-i","testsrc2=s=320x240:r=15","-t","2","-c:v","libx264","-threads","1",video)
+    proc=subprocess.CompletedProcess([],0,stdout=(__import__("json").dumps(str(video))+"\n").encode(),stderr=b"")
+    assert module.downloaded_path(proc,p)==video
+print("Section selection and final media path tests passed")

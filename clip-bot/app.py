@@ -19,7 +19,7 @@ CHUNK_MAX=8*1024*1024
 UPLOAD_TTL=7200
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.2.0"
+VERSION="2.3.0"
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
 results={}
 
@@ -109,35 +109,111 @@ def allowed(url):
         p=urlparse(url); host=(p.hostname or "").lower()
         return p.scheme in ("https","http") and not p.username and not p.password and any(host==x or host.endswith("."+x) for x in ("youtube.com","youtu.be","vk.com","vkvideo.ru","rutube.ru","vimeo.com","dailymotion.com","dai.ly","tiktok.com"))
     except ValueError: return False
+class PlatformAccessError(RuntimeError): pass
+def ytdlp_common():
+    return ["yt-dlp","--ignore-config","--no-playlist","--playlist-items","1","--no-progress","--restrict-filenames","--socket-timeout","25","--retries","2","--fragment-retries","2","--concurrent-fragments","1","--js-runtimes","node:/usr/local/bin/node"]
+def platform_error(s):
+    low=s.lower()
+    if any(x in low for x in ("sign in to confirm","not a bot","http error 403","http error 429","login required","private video","age-restricted","captcha","drm protected","geo-restricted","not available in your country")):
+        raise PlatformAccessError("Площадка отклонила доступ с сервера или требует авторизацию. Загрузи разрешённый исходник через кнопку «Загрузить большой файл».")
+def ytdlp_call(args,url,timeout):
+    try:
+        p=subprocess.run(ytdlp_common()+args+["--",url],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
+    except subprocess.TimeoutExpired: raise RuntimeError("Превышено время загрузки.")
+    err=p.stderr.decode("utf-8","replace")
+    safe=re.sub(r"https?://\S+","[url]",err[-2000:])
+    if TOKEN: safe=safe.replace(TOKEN,"[redacted]")
+    logging.info("yt-dlp rc=%s: %s",p.returncode,safe)
+    platform_error(err)
+    return p
+def video_metadata(url):
+    p=ytdlp_call(["--skip-download","--dump-single-json"],url,100)
+    if p.returncode: raise RuntimeError("Не удалось получить сведения о видео.")
+    try:
+        meta=json.loads(p.stdout)
+        if meta.get("entries"): meta=next(x for x in meta["entries"] if x)
+        duration=float(meta.get("duration") or 0)
+    except (ValueError,TypeError,StopIteration,KeyError): raise RuntimeError("Площадка не сообщила длительность видео.")
+    if meta.get("is_live") or not 30<=duration<=7200: raise RuntimeError("Поддерживаются записанные видео от 30 секунд до 2 часов.")
+    logging.info("Video metadata: duration=%.1f formats=%d",duration,len(meta.get("formats") or []))
+    return meta,duration
+def downloaded_path(p,folder):
+    # The print hook reports the real final name even after merging or remuxing.
+    root=folder.resolve()
+    paths=[]
+    stdout=p.stdout.decode("utf-8","replace")
+    for line in stdout.splitlines():
+        try:
+            name=json.loads(line)
+            if isinstance(name,str): paths.append(Path(name))
+        except (ValueError,TypeError): pass
+    paths+=list(folder.iterdir())
+    candidates=[]
+    for f in paths:
+        try:
+            if f.resolve().parent!=root or not f.is_file() or f.suffix.lower() not in (".mp4",".webm",".mkv",".mov",".avi",".m4v",".ts",".flv",".mpeg",".mpg"): continue
+            if 0<f.stat().st_size<=UPLOAD_MAX: candidates.append(f)
+        except OSError: continue
+    for f in sorted(set(candidates),key=lambda x:x.stat().st_size,reverse=True):
+        try: probe(f); return f
+        except RuntimeError: continue
+    logging.warning("No usable media after yt-dlp; files=%s; stdout=%s",[(f.suffix,f.stat().st_size) for f in folder.iterdir() if f.is_file()],re.sub(r"https?://\S+","[url]",stdout[-400:]))
+    return None
+def download_attempt(url,folder,fmt,span=None):
+    if shutil.disk_usage(folder).free<128*1024*1024: raise RuntimeError("Недостаточно места для видео.")
+    for f in folder.iterdir():
+        if f.is_file(): f.unlink()
+    args=["--no-simulate","--print","after_move:%(filepath)j","--max-filesize","2G","--merge-output-format","mkv","-f",fmt,"-o",str(folder/"media.%(ext)s")]
+    if span is not None:
+        start,end=span
+        args+=["--download-sections",f"*{start:.3f}-{end:.3f}","--force-keyframes-at-cuts"]
+    p=ytdlp_call(args,url,720 if span is None else 240)
+    if p.returncode==0: return downloaded_path(p,folder)
+    return None
 def download_url(url,folder):
     if not allowed(url): raise RuntimeError("Отправь ссылку на поддерживаемую площадку.")
-    common=["yt-dlp","--ignore-config","--no-playlist","--playlist-items","1","--no-progress","--restrict-filenames","--socket-timeout","30","--retries","2","--fragment-retries","2","--concurrent-fragments","1","--js-runtimes","node:/usr/local/bin/node","--match-filter","!is_live & duration >=? 30 & duration <=? 7200","--max-filesize","2G","--merge-output-format","mp4","-o",str(folder/"source.%(ext)s")]
-    formats=["bv*[height<=480]+ba/b[height<=480]/b[height<=720]","b[height<=720]/bv*[height<=720]+ba/b"]
+    formats=["b[height<=720]/bv*[height<=720]+ba/b","bv*[height<=480]+ba/b[height<=480]/b","w"]
     for fmt in formats:
         try:
-            p=subprocess.run(common+["-f",fmt,"--",url],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=600)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("Загрузка превысила лимит времени. Загрузи файл через браузер.")
-        err=p.stderr.decode("utf-8",errors="replace")
-        safe=re.sub(r"https?://\S+","[url]",err[-2000:])
-        if TOKEN: safe=safe.replace(TOKEN,"[redacted]")
-        logging.info("yt-dlp rc=%s: %s",p.returncode,safe)
-        if p.returncode==0:
-            candidates=[f for f in folder.glob("source.*") if f.suffix.lower() in (".mp4",".webm",".mkv",".mov",".avi",".m4v",".ts") and f.stat().st_size>0]
-            for f in sorted(candidates,key=lambda x:x.stat().st_size,reverse=True):
-                try:
-                    probe(f)
-                    if f.stat().st_size>UPLOAD_MAX: raise RuntimeError("Исходник превышает лимит 2 ГБ.")
-                    return f
-                except RuntimeError: continue
-        low=err.lower()
-        if any(x in low for x in ("sign in","not a bot","http error 403","http error 429","login required","private video","age-restricted","captcha","drm protected","geo-restricted")):
-            raise RuntimeError("Площадка ограничила доступ с сервера или требует авторизацию. Загрузи разрешённый исходник через браузер.")
-        if any(x in low for x in ("unsupported url","video unavailable","not available in your country")):
-            raise RuntimeError("Ссылка не поддерживается либо видео недоступно. Загрузи исходник через браузер.")
-        for f in folder.glob("source.*"):
-            if f.is_file(): f.unlink(missing_ok=True)
-    raise RuntimeError("Загрузка не завершилась: формат недоступен, видео слишком большое или площадка не отдала файл. Попробуй загрузку через браузер.")
+            src=download_attempt(url,folder,fmt)
+            if src: return src
+        except PlatformAccessError: raise
+        except RuntimeError as e: logging.warning("Full download failed: %s",str(e)[:160])
+    raise RuntimeError("Полный файл не получен.")
+def section_starts(meta,dur):
+    ranked=[]
+    for point in meta.get("heatmap") or []:
+        try:
+            s=max(0,min(dur-30,(float(point["start_time"])+float(point["end_time"]))/2-15))
+            ranked.append((float(point["value"]),s))
+        except (KeyError,ValueError,TypeError): continue
+    chosen=[]
+    for _,s in sorted(ranked,reverse=True):
+        if all(abs(s-t)>=30 for t in chosen): chosen.append(s)
+        if len(chosen)==5: return sorted(chosen)
+    for chapter in meta.get("chapters") or []:
+        try: s=max(0,min(dur-30,float(chapter["start_time"])))
+        except (KeyError,ValueError,TypeError): continue
+        if all(abs(s-t)>=30 for t in chosen): chosen.append(s)
+        if len(chosen)==5: return sorted(chosen)
+    for s in even(dur):
+        if all(abs(s-t)>=30 for t in chosen): chosen.append(s)
+        if len(chosen)==5: return sorted(chosen)
+    return even(dur)
+def download_section(url,folder,start,duration):
+    end=min(duration,start+31)
+    for fmt in ("b[height<=720]/bv*[height<=720]+ba/b","bv*[height<=480]+ba/b[height<=480]/b"):
+        try:
+            src=download_attempt(url,folder,fmt,(start,end))
+            if src:
+                actual,_,_,_=probe(src)
+                # Refuse a whole-file response or truncated clip: the section engine must actually return a range.
+                if 29.5<=actual<=34: return src
+                logging.warning("Section length invalid: %.2f",actual)
+        except PlatformAccessError: raise
+        except RuntimeError as e: logging.warning("Section download failed: %s",str(e)[:160])
+    raise RuntimeError("Площадка не отдала запрошенный фрагмент. Загрузи исходник через браузер.")
+
 def even(dur):
     if dur<30: raise RuntimeError("Для 30-секундных клипов исходник должен быть не короче 30 секунд.")
     return [round((dur-30)*i/4,3) for i in range(5)]
@@ -264,12 +340,54 @@ def insert(chat,src,ad,folder):
     if (final_w,final_h)!=(w,h): raise RuntimeError("Контроль разрешения не пройден.")
     sendvideo(chat,output,f"✅ Реклама поверх основного кадра\n📐 {w}×{h} — исходное разрешение\n⏸ Пауза на {mid:.1f} с, реклама {ad_d:.1f} с.\n🎞 Высокое качество CRF 17. Оригинал продолжается после рекламы.")
 
+def render_one(chat,src,start,display_start,i,folder,audio):
+    send(chat,f"⚙️ Клип {i}/5 • тайм-код {int(display_start//60):02d}:{int(display_start%60):02d} • монтаж и субтитры…")
+    sub=folder/f"clip{i}"; sub.mkdir()
+    subtitle_error=False
+    try: srt=subs(src,start,sub,audio)
+    except Exception as e:
+        logging.warning("Subtitle generation failed: %s",type(e).__name__); srt=None; subtitle_error=True
+    output=sub/f"clip-{i:02d}.mp4"
+    try: clip(src,start,output,srt)
+    except RuntimeError:
+        if not srt: raise
+        logging.warning("Subtitle rendering failed; retrying clip without subtitles"); srt=None; subtitle_error=True; clip(src,start,output,None)
+    status="⚠️ Субтитры не удалось создать" if subtitle_error else ("💬 Русские субтитры" if srt else "🔇 Речь не обнаружена — субтитры отсутствуют")
+    sendvideo(chat,output,f"🎬 Клип {i}/5\n1080×1920 • 30 секунд\n{status}"); shutil.rmtree(sub)
 def work(chat,mode,source,fid):
     with tempfile.TemporaryDirectory(prefix="clipstudio-") as tmp:
         folder=Path(tmp)
         if isinstance(source,dict):
             src=folder/"source.mp4"; shutil.move(source["path"],src)
-        elif mode=="ai" and allowed(source): src=download_url(source,folder)
+        elif mode=="ai" and allowed(source):
+            send(chat,"🌐 Проверяю ссылку и форматы видео…")
+            meta,duration=video_metadata(source)
+            full=folder/"full"; full.mkdir()
+            # For long videos try the range engine first to avoid downloading gigabytes.
+            src=None
+            if duration<=600:
+                try: src=download_url(source,full)
+                except PlatformAccessError: raise
+                except RuntimeError: pass
+            if src is None:
+                send(chat,"✂️ Режим фрагментов: получаю только нужные участки видео. Моменты выбираются по главам и популярности, если площадка их сообщает; иначе равномерно.")
+                starts=section_starts(meta,duration)
+                part=folder/"section"; part.mkdir()
+                sent=0
+                try:
+                    for i,start in enumerate(starts,1):
+                        send(chat,f"📥 Загружаю фрагмент {i}/5…")
+                        segment=download_section(source,part,start,duration)
+                        _,audio,_,_=probe(segment)
+                        render_one(chat,segment,0,start,i,folder,audio)
+                        sent+=1
+                except PlatformAccessError: raise
+                except RuntimeError:
+                    if sent: raise RuntimeError(f"Отправлено {sent} из 5 клипов. Остальные фрагменты недоступны. Загрузи исходник через браузер.")
+                    send(chat,"🔄 Площадка не поддерживает частичную загрузку. Пробую полный файл.")
+                    src=download_url(source,full)
+                if sent==5:
+                    send(chat,"✨ Готово! Все пять клипов отправлены.",menu()); return
         else: src=folder/"source.mp4"; download(source,src)
         dur,audio,_,_=probe(src)
         if mode=="banner":
@@ -280,20 +398,9 @@ def work(chat,mode,source,fid):
         send(chat,"🔎 Видео получено. Выбираю моменты и распознаю речь.")
         starts=smart(src,dur,audio) if mode=="ai" else even(dur)
         for i,start in enumerate(starts,1):
-            send(chat,f"⚙️ Клип {i}/5 • тайм-код {int(start//60):02d}:{int(start%60):02d} • монтаж и субтитры…")
-            sub=folder/f"clip{i}"; sub.mkdir()
-            subtitle_error=False
-            try: srt=subs(src,start,sub,audio)
-            except Exception as e:
-                logging.warning("Subtitle generation failed: %s",type(e).__name__); srt=None; subtitle_error=True
-            output=sub/f"clip-{i:02d}.mp4"
-            try: clip(src,start,output,srt)
-            except RuntimeError:
-                if not srt: raise
-                logging.warning("Subtitle rendering failed; retrying clip without subtitles"); srt=None; subtitle_error=True; clip(src,start,output,None)
-            status="⚠️ Субтитры не удалось создать" if subtitle_error else ("💬 Русские субтитры" if srt else "🔇 Речь не обнаружена — субтитры отсутствуют")
-            sendvideo(chat,output,f"🎬 Клип {i}/5\n1080×1920 • 30 секунд\n{status}"); shutil.rmtree(sub)
+            render_one(chat,src,start,start,i,folder,audio)
         send(chat,"✨ Готово! Все пять клипов отправлены.",menu())
+
 def worker():
     while True:
         chat,mode,src,fid=jobs.get()
