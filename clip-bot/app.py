@@ -20,7 +20,7 @@ CHUNK_MAX=8*1024*1024
 UPLOAD_TTL=7200
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.5.0"
+VERSION="2.6.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -43,8 +43,10 @@ def menu():
     return {"inline_keyboard":[[{"text":"🤖 ИИ нарезка","callback_data":"ai"}],[{"text":"🎦 Баннер","callback_data":"banner"}],[{"text":"🎬 Нарезка","callback_data":"cut"}]]}
 def back(mode=""):
     rows=[]
-    if mode in ("ai","cut","banner","express"): rows.append([{"text":"📤 Загрузить большой файл","callback_data":"upload_"+mode}])
+    if mode in ("ai","cut","banner","express","ai_express"): rows.append([{"text":"📤 Загрузить большой файл","callback_data":"upload_"+mode}])
     if mode=="cut": rows.append([{"text":"⚡ Экспресс без перекодирования","callback_data":"express"}])
+    if mode=="ai": rows.append([{"text":"⚡ ИИ Экспресс","callback_data":"ai_express"}])
+    if mode=="ai_express": rows.append([{"text":"🤖 ИИ с субтитрами","callback_data":"ai"}])
     if mode=="express": rows.append([{"text":"🎬 Нарезка с субтитрами","callback_data":"cut"}])
     rows.append([{"text":"🏠 Главное меню","callback_data":"home"}])
     return {"inline_keyboard":rows}
@@ -77,7 +79,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 2.5",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 2.6",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -229,14 +231,15 @@ def downloaded_path(p,folder):
         except RuntimeError: continue
     logging.warning("No usable media after yt-dlp; files=%s; stdout=%s",[(f.suffix,f.stat().st_size) for f in folder.iterdir() if f.is_file()],re.sub(r"https?://\S+","[url]",stdout[-400:]))
     return None
-def download_attempt(url,folder,fmt,span=None):
+def download_attempt(url,folder,fmt,span=None,express=False):
     if shutil.disk_usage(folder).free<128*1024*1024: raise RuntimeError("Недостаточно места для видео.")
     for f in folder.iterdir():
         if f.is_file(): f.unlink()
     args=["--no-simulate","--print","after_move:%(filepath)j","--max-filesize","2G","--merge-output-format","mkv","-f",fmt,"-o",str(folder/"media.%(ext)s")]
     if span is not None:
         start,end=span
-        args+=["--download-sections",f"*{start:.3f}-{end:.3f}","--force-keyframes-at-cuts"]
+        args+=["--download-sections",f"*{start:.3f}-{end:.3f}"]
+        if not express: args+=["--force-keyframes-at-cuts"]
     p=ytdlp_call(args,url,720 if span is None else 240)
     if p.returncode==0: return downloaded_path(p,folder)
     return None
@@ -270,11 +273,11 @@ def section_starts(meta,dur):
         if all(abs(s-t)>=30 for t in chosen): chosen.append(s)
         if len(chosen)==5: return sorted(chosen)
     return even(dur)
-def download_section(url,folder,start,duration):
+def download_section(url,folder,start,duration,express=False):
     end=min(duration,start+31)
     for fmt in ("b[height<=720]/bv*[height<=720]+ba/b","bv*[height<=480]+ba/b[height<=480]/b"):
         try:
-            src=download_attempt(url,folder,fmt,(start,end))
+            src=download_attempt(url,folder,fmt,(start,end),express=express)
             if src:
                 actual,_,_,_=probe(src)
                 # Refuse a whole-file response or truncated clip: the section engine must actually return a range.
@@ -478,7 +481,9 @@ def work(chat,mode,source,fid):
         folder=Path(tmp)
         if isinstance(source,dict):
             src=folder/"source.mp4"; shutil.move(source["path"],src)
-        elif mode=="ai" and allowed(source):
+        elif mode in ("ai","ai_express") and allowed(source):
+            express=mode=="ai_express"
+            began=time.monotonic()
             send(chat,"🌐 Проверяю ссылку и форматы видео…")
             full=folder/"full"; full.mkdir()
             try: meta,duration=video_metadata(source)
@@ -487,7 +492,7 @@ def work(chat,mode,source,fid):
                 send(chat,"🔄 Метаданные недоступны. Пробую обычную загрузку и проверку длительности файла.")
                 src=download_url(source,full)
                 dur,audio,_,_=probe(src)
-                render_batch(chat,src,smart(src,dur,audio),folder,audio); return
+                render_batch(chat,src,smart(src,dur,audio),folder,audio,express=express); return
             # For long videos try the range engine first to avoid downloading gigabytes.
             src=None
             if duration<=600:
@@ -502,9 +507,10 @@ def work(chat,mode,source,fid):
                 try:
                     for i,start in enumerate(starts,1):
                         send(chat,f"📥 Загружаю фрагмент {i}/5…")
-                        segment=download_section(source,part,start,duration)
+                        segment=download_section(source,part,start,duration,express=express)
                         _,audio,_,_=probe(segment)
-                        render_one(chat,segment,0,start,i,folder,audio)
+                        if express: deliver_one(chat,encode_express(segment,0,i,folder))
+                        else: render_one(chat,segment,0,start,i,folder,audio)
                         sent+=1
                 except PlatformAccessError: raise
                 except RuntimeError:
@@ -512,7 +518,7 @@ def work(chat,mode,source,fid):
                     send(chat,"🔄 Площадка не поддерживает частичную загрузку. Пробую полный файл.")
                     src=download_url(source,full)
                 if sent==5:
-                    send(chat,"✨ Готово! Все пять клипов отправлены.",menu()); return
+                    send(chat,f"✨ Готово! Все пять клипов отправлены.\n⏱ Загрузка фрагментов и обработка: {time.monotonic()-began:.1f} с.",menu()); return
         else: src=folder/"source.mp4"; download(source,src)
         dur,audio,_,_=probe(src)
         if mode=="banner":
@@ -520,9 +526,10 @@ def work(chat,mode,source,fid):
             if Path("/app/banner.mp4").exists(): shutil.copyfile("/app/banner.mp4",ad)
             else: raise RuntimeError("Встроенный рекламный файл отсутствует в сборке.")
             send(chat,"🎦 Вставляю рекламу ровно посередине…"); insert(chat,src,ad,folder); return
-        if mode=="express":
+        if mode in ("express","ai_express"):
             send(chat,"⚡ Видео получено. Копирую пять фрагментов без перекодирования…")
-            render_batch(chat,src,even(dur),folder,audio,express=True); return
+            starts=section_starts(meta,dur) if mode=="ai_express" and "meta" in locals() else (smart(src,dur,audio) if mode=="ai_express" else even(dur))
+            render_batch(chat,src,starts,folder,audio,express=True); return
         send(chat,"🔎 Видео получено. Выбираю моменты и распознаю речь.")
         starts=smart(src,dur,audio) if mode=="ai" else even(dur)
         render_batch(chat,src,starts,folder,audio)
@@ -641,8 +648,10 @@ def handle(u):
         chat=cb.get("message",{}).get("chat",{}).get("id")
         if not chat: return
         api("answerCallbackQuery",{"callback_query_id":cb["id"]}); mode=cb.get("data","home")
-        if mode.startswith("upload_") and mode[7:] in ("ai","cut","banner","express"): upload_link(chat,mode[7:]); return
+        if mode.startswith("upload_") and mode[7:] in ("ai","cut","banner","express","ai_express"): upload_link(chat,mode[7:]); return
         if mode=="setbanner": modes[chat]="banner"; show(chat,"banner")
+        elif mode=="ai_express":
+            modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять моментов по главам и популярности (если доступны), иначе равномерно. Для своего файла — анализ звуковой активности. Нарезка примерно по 30 секунд без дополнительного перекодирования, без субтитров и вертикального кадрирования. Время скачивания зависит от площадки.",back(mode))
         elif mode=="express":
             modes[chat]=mode; send(chat,"⚡ ЭКСПРЕСС\n\n5 фрагментов примерно по 30 секунд без перекодирования. Исходное разрешение и качество сохраняются. Субтитры и вертикальное кадрирование не добавляются. Точность границ зависит от ключевых кадров. Для максимальной скорости отправь MP4 с H.264/AAC. Время передачи файла и серверная нагрузка могут увеличить обработку.",back("express"))
         elif mode in SCREENS: modes[chat]=mode; show(chat,mode)
@@ -658,17 +667,17 @@ def handle(u):
         mime=video.get("mime_type","")
         if m.get("document") and mime and not mime.startswith("video/") and not str(video.get("file_name","")).lower().endswith(".mp4"): send(chat,"Пришли MP4."); return
         if video.get("file_size",0)>MAX:
-            if mode in ("ai","cut","banner","express"): upload_link(chat,mode)
+            if mode in ("ai","cut","banner","express","ai_express"): upload_link(chat,mode)
             else: send(chat,"Выбери раздел и загрузку большого файла.",menu())
             return
         if mode=="banner" or mode=="setbanner": submit(chat,"banner",video["file_id"])
-        elif mode in ("ai","cut","express"): submit(chat,mode,video["file_id"])
+        elif mode in ("ai","cut","express","ai_express"): submit(chat,mode,video["file_id"])
         else: send(chat,"Выбери «Нарезка» или «Баннер».",menu())
-    elif text and mode=="ai":
+    elif text and mode in ("ai","ai_express"):
         match=re.search(r"https?://[^\s<>]+",text)
         url=match.group(0).rstrip(".,!)]") if match else text
-        if allowed(url): submit(chat,"ai",url)
-        else: send(chat,"🔗 Отправь ссылку на поддерживаемую площадку.",back("ai"))
+        if allowed(url): submit(chat,mode,url)
+        else: send(chat,"🔗 Отправь ссылку на поддерживаемую площадку.",back(mode))
     else: send(chat,"Выбери инструмент в меню.",menu())
 def update_worker():
     while True:

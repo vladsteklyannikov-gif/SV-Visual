@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.5.0"
+    assert client.get("/healthz").json["version"]=="2.6.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -82,3 +82,12 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         module.sendvideo, module.send=old_sendvideo,old_send
 print("Express stream copy and five-clip pipeline tests passed")
+
+assert any(button["callback_data"]=="ai_express" for row in module.back("ai")["inline_keyboard"] for button in row)
+assert any(button["callback_data"]=="upload_ai_express" for row in module.back("ai_express")["inline_keyboard"] for button in row)
+from unittest.mock import patch
+with patch.object(module,"video_metadata",return_value=({},150)), patch.object(module,"download_url",return_value=Path("mock.mp4")), patch.object(module,"probe",return_value=(150,False,1280,720)), patch.object(module,"render_batch") as batch, patch.object(module,"send"):
+    module.work(1,"ai_express","https://youtu.be/0vvI_H0_YhE",None)
+    assert batch.call_args.kwargs["express"] is True
+    assert batch.call_args.args[2]==[0,30,60,90,120]
+print("AI express routing and link processing tests passed")
