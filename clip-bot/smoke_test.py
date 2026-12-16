@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.8.0"
+    assert client.get("/healthz").json["version"]=="2.9.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -78,9 +78,9 @@ with tempfile.TemporaryDirectory() as tmp:
         module.sendvideo=lambda chat,path,caption: delivered.append((chat,caption,path.exists(),module.probe(path)[2:]))
         module.send=lambda *args:None
         from unittest.mock import patch as mock_patch
-        artifact=module.encode_express(source,0,9,p)
+        artifact=module.encode_express(source,0,9,p,False)
         assert module.probe(artifact[0])[2:]==(1080,1920)
-        def fast_fixture(src,start,i,folder):
+        def fast_fixture(src,start,i,folder,audio):
             sub=folder/f"clip{i}"; sub.mkdir()
             out=sub/"fixture.mp4"
             import shutil
@@ -116,3 +116,28 @@ with module.app.test_client() as client:
     assert client.get("/upload/"+first+"x").status_code==410
     assert client.get("/upload/"+module.make_upload_ticket(12345,"banner",ttl=-1)).status_code==410
 print("Stateless signed upload links and expiration tests passed")
+
+with tempfile.TemporaryDirectory() as tmp:
+    p=Path(tmp); source=p/"source.mp4"
+    module.ff("-f","lavfi","-i","testsrc2=s=160x90:r=10","-t","2","-c:v","libx264","-threads","1",source)
+    def synthetic_subs(src,start,folder,audio):
+        assert audio is True
+        path=folder/"subs.srt"
+        path.write_text("1\n00:00:00,000 --> 00:00:01,900\nРусские субтитры\n",encoding="utf-8")
+        return path
+    with patch.object(module,"subs",side_effect=synthetic_subs) as speech, patch.object(module,"clip",wraps=module.clip) as render:
+        output,caption,sub=module.encode_express(source,0,1,p,True)
+        assert speech.call_count==1 and render.call_args.args[3]==sub/"subs.srt"
+        assert module.probe(output)[2:]==(1080,1920)
+        assert "Русские субтитры" in caption
+    with patch.object(module,"subs",side_effect=RuntimeError("test transcription error")):
+        output,caption,sub=module.encode_express(source,0,2,p,True)
+        assert "Субтитры не удалось создать" in caption
+        assert module.probe(output)[2:]==(1080,1920)
+print("Express subtitle burn-in and failure handling tests passed")
+
+with patch.object(module,"video_metadata",return_value=({},1200)), patch.object(module,"download_section",return_value=Path("mock.mp4")), patch.object(module,"probe",return_value=(31,True,1280,720)), patch.object(module,"encode_express",return_value=("output","caption","folder")) as encode, patch.object(module,"deliver_one"), patch.object(module,"send"):
+    module.work(1,"ai_express","https://youtu.be/0vvI_H0_YhE",None)
+    assert encode.call_count==5
+    assert all(call.args[4] is True for call in encode.call_args_list)
+print("AI express range subtitle routing tests passed")

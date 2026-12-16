@@ -21,7 +21,7 @@ CHUNK_MAX=8*1024*1024
 UPLOAD_TTL=7200
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.8.0"
+VERSION="2.9.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -103,7 +103,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 2.8",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 2.9",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -483,21 +483,33 @@ def copy_clip(src,start,out):
     if not 27.5<=duration<=34:
         raise RuntimeError("У исходника слишком длинный интервал между ключевыми кадрами. Для точных 30 секунд используй обычную нарезку.")
     return duration,w,h
-def encode_express(src,start,i,folder):
+def encode_express(src,start,i,folder,audio):
+    began=time.monotonic()
     sub=folder/f"clip{i}"; sub.mkdir()
     out=sub/f"clip-{i:02d}.mp4"
-    # Express skips speech recognition, but follows the same mandatory portrait crop.
-    clip(src,start,out,None)
+    subtitle_error=False
+    try: srt=subs(src,start,sub,audio)
+    except Exception as e:
+        logging.warning("Express subtitle generation failed: %s",type(e).__name__)
+        srt=None; subtitle_error=True
+    try: clip(src,start,out,srt)
+    except RuntimeError:
+        if not srt: raise
+        logging.warning("Express subtitle rendering failed; retrying without subtitles")
+        srt=None; subtitle_error=True
+        clip(src,start,out,None)
     dur,_,w,h=probe(out)
     if (w,h)!=(1080,1920): raise RuntimeError("Не удалось сформировать вертикальное видео.")
-    return out,f"⚡ Экспресс {i}/5\n1080×1920 • 9:16 • {dur:.1f} с • Без субтитров",sub
+    status="⚠️ Субтитры не удалось создать" if subtitle_error else ("💬 Русские субтитры" if srt else "🔇 Речь не обнаружена — субтитры отсутствуют")
+    logging.info("Express clip %d encoded in %.2fs; subtitles=%s",i,time.monotonic()-began,bool(srt))
+    return out,f"⚡ Экспресс {i}/5\n1080×1920 • 9:16 • {dur:.1f} с\n{status}",sub
 def render_batch(chat,src,starts,folder,audio,express=False):
     # Single encoder plus one network uploader. Keep memory and disk bounded.
     began=time.monotonic(); sent=0
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending=None
         for i,start in enumerate(starts,1):
-            artifact=encode_express(src,start,i,folder) if express else encode_one(chat,src,start,start,i,folder,audio)
+            artifact=encode_express(src,start,i,folder,audio) if express else encode_one(chat,src,start,start,i,folder,audio)
             if pending is not None: pending.result(); sent+=1
             pending=pool.submit(deliver_one,chat,artifact)
         if pending is not None: pending.result(); sent+=1
@@ -537,7 +549,7 @@ def work(chat,mode,source,fid):
                         send(chat,f"📥 Загружаю фрагмент {i}/5…")
                         segment=download_section(source,part,start,duration,express=express)
                         _,audio,_,_=probe(segment)
-                        if express: deliver_one(chat,encode_express(segment,0,i,folder))
+                        if express: deliver_one(chat,encode_express(segment,0,i,folder,audio))
                         else: render_one(chat,segment,0,start,i,folder,audio)
                         sent+=1
                 except PlatformAccessError: raise
@@ -555,7 +567,7 @@ def work(chat,mode,source,fid):
             else: raise RuntimeError("Встроенный рекламный файл отсутствует в сборке.")
             send(chat,"🎦 Вставляю рекламу ровно посередине…"); insert(chat,src,ad,folder); return
         if mode in ("express","ai_express"):
-            send(chat,"⚡ Видео получено. Обрезаю пять фрагментов до 1080×1920…")
+            send(chat,"⚡ Видео получено. Обрезаю пять фрагментов до 1080×1920 и создаю субтитры…")
             starts=section_starts(meta,dur) if mode=="ai_express" and "meta" in locals() else (smart(src,dur,audio) if mode=="ai_express" else even(dur))
             render_batch(chat,src,starts,folder,audio,express=True); return
         send(chat,"🔎 Видео получено. Выбираю моменты и распознаю речь.")
@@ -598,7 +610,7 @@ def browser_upload(ticket):
     data=read_upload_ticket(ticket)
     if not data: return "Ссылка недействительна или истекла. Открой новую в Telegram.",410
     if request.method=="GET":
-        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.7</h1><p>Загрузить исходное видео</p><small>До 2 ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status"></p></main><script>
+        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.9</h1><p>Загрузить исходное видео</p><small>До 2 ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status"></p></main><script>
 const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=2147483648,CHUNK=8388608;
 const uploadPath=location.pathname.replace(/\/+$/,'');
 async function state(){
@@ -711,9 +723,9 @@ def handle(u):
         if mode.startswith("upload_") and mode[7:] in ("ai","cut","banner","express","ai_express"): upload_link(chat,mode[7:]); return
         if mode=="setbanner": modes[chat]="banner"; show(chat,"banner")
         elif mode=="ai_express":
-            modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять моментов по главам и популярности (если доступны), иначе равномерно. Для своего файла — анализ звуковой активности. Пять фрагментов по 30 секунд, вертикальная обрезка 1080×1920 (9:16), без субтитров. Время скачивания зависит от площадки.",back(mode))
+            modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять моментов по главам и популярности (если доступны), иначе равномерно. Для своего файла — анализ звуковой активности. Пять фрагментов по 30 секунд, вертикальная обрезка 1080×1920 (9:16), автоматические русские субтитры при наличии речи. Время скачивания зависит от площадки.",back(mode))
         elif mode=="express":
-            modes[chat]=mode; send(chat,"⚡ ЭКСПРЕСС\n\n5 фрагментов по 30 секунд. Вертикальная обрезка 1080×1920 (9:16) без растягивания. Субтитры не добавляются, чтобы ускорить обработку. Для максимальной скорости отправь MP4 с H.264/AAC. Время передачи файла и серверная нагрузка могут увеличить обработку.",back("express"))
+            modes[chat]=mode; send(chat,"⚡ ЭКСПРЕСС\n\n5 фрагментов по 30 секунд. Вертикальная обрезка 1080×1920 (9:16) без растягивания. Автоматические русские субтитры при наличии речи. Для максимальной скорости отправь MP4 с H.264/AAC. Время передачи файла и серверная нагрузка могут увеличить обработку.",back("express"))
         elif mode in SCREENS: modes[chat]=mode; show(chat,mode)
         return
     m=u.get("message")
