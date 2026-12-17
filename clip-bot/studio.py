@@ -126,41 +126,49 @@ def message(a,chat,mode,m,text):
 def sample(a,src,t):
     raw=a.ff("-ss",max(0,t),"-i",src,"-frames:v","1","-vf","scale=320:180:force_original_aspect_ratio=decrease","-f","image2pipe","-vcodec","mjpeg","pipe:1",timeout=25)
     return Image.open(BytesIO(raw)).convert("RGB")
+def middle_slots(dur,length,count):
+    if dur<length: raise RuntimeError("Исходник короче выбранного клипа.")
+    if count<1: raise ValueError("Invalid clip count")
+    last=max(0.,dur-length)
+    # Keep whole clips in the middle 60% where possible. Short sources may overlap.
+    lo,hi=.2*dur,.8*dur-length
+    if hi<lo: lo,hi=.2*last,.8*last
+    if count==1: return [(lo,(lo+hi)/2,hi)]
+    gap=(hi-lo)/(count-1)
+    # Candidate ranges cannot touch each other on a sufficiently long source.
+    jitter=min(gap*.3,max(0.,(gap-length)/2))
+    return [(max(lo,lo+i*gap-jitter),lo+i*gap,min(hi,lo+i*gap+jitter)) for i in range(count)]
+def activity_score(a,src,dur,audio,start,length):
+    sound=motion=0.
+    try:
+        from PIL import ImageChops
+        im1=sample(a,src,start+min(1,length/4))
+        im2=sample(a,src,min(dur-.05,start+min(4,length/2)))
+        motion=ImageStat.Stat(ImageChops.difference(im1.resize((80,45)),im2.resize((80,45))).convert("L")).mean[0]/255
+    except Exception: pass
+    if audio:
+        try:
+            raw=a.ff("-ss",start,"-i",src,"-t",min(5,length),"-vn","-ac","1","-ar","4000","-f","s16le","pipe:1",timeout=30)
+            samples=array("h",raw[:len(raw)//2*2])[::16]
+            if samples: sound=min(1.,math.sqrt(sum(v*v for v in samples)/len(samples))/6500)
+        except Exception: pass
+    return round(min(100,100*(.55*sound+.45*min(1,motion*4))))
 def choose(a,src,dur,audio,p):
     length=p["length"]; count=p["count"]
     if dur<length: raise RuntimeError("Исходник короче выбранного клипа.")
     last=max(0,dur-length)
-    even=[round(last*i/max(1,count-1),3) for i in range(count)]
-    if not p["viral"] and not p["score"]: return [(s,None) for s in even]
-    candidates=sorted(set(even+[round(last*i/ max(1,min(15,count*2)-1),3) for i in range(min(15,count*2))]))
-    ranks=[]
-    for start in candidates:
-        sound=motion=0.
-        try:
-            im1=sample(a,src,start+min(1,length/4)); im2=sample(a,src,min(dur-.05,start+min(4,length/2)))
-            from PIL import ImageChops
-            motion=ImageStat.Stat(ImageChops.difference(im1.resize((80,45)),im2.resize((80,45))).convert("L")).mean[0]/255
-        except Exception: pass
-        if audio:
-            try:
-                raw=a.ff("-ss",start,"-i",src,"-t",min(5,length),"-vn","-ac","1","-ar","4000","-f","s16le","pipe:1",timeout=30)
-                samples=array("h",raw[:len(raw)//2*2])[::16]
-                if samples: sound=min(1.,math.sqrt(sum(v*v for v in samples)/len(samples))/6500)
-            except Exception: pass
-        score=round(min(100,100*(.55*sound+.45*min(1,motion*4))))
-        ranks.append((score,start))
-    if not p["viral"]: return [(s,dict((x,y) for y,x in ranks).get(s,0)) for s in even]
+    if not p["viral"]:
+        even=[round(last*i/max(1,count-1),3) for i in range(count)]
+        return [(s,activity_score(a,src,dur,audio,s,length) if p["score"] else None) for s in even]
     picked=[]
-    for score,start in sorted(ranks,reverse=True):
-        if all(abs(start-x)>=length for x,_ in picked): picked.append((start,score))
-        if len(picked)==count: break
-    if len(picked)<count:
-        scores={x:y for y,x in ranks}
-        for s in even:
-            if not any(abs(s-x)<.05 for x,_ in picked): picked.append((s,scores.get(s,0)))
-            if len(picked)==count: break
-    if len(picked)<count: picked=[(s,0) for s in even]
-    return sorted(picked)
+    for lo,center,hi in middle_slots(dur,length,count):
+        candidates=sorted(set(round(x,3) for x in (lo,center,hi)))
+        if len(candidates)==1 and not p["score"]: 
+            picked.append((round(center,3),None)); continue
+        ranked=[(activity_score(a,src,dur,audio,start,length),-abs(start-center),start) for start in candidates]
+        score,_,start=max(ranked)
+        picked.append((start,score))
+    return picked
 def focus_point(a,src,start,length):
     # Sampled face-aware crop, not real-time person tracking.
     try:

@@ -28,7 +28,7 @@ UPLOAD_TTL=7200
 LARGE_UPLOAD_TTL=86400
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="3.0.0"
+VERSION="3.1.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -90,7 +90,7 @@ def send(chat,text,k=None):
     return api("sendMessage",d)
 SCREENS={
 "home":("CLIP STUDIO","ТВОЯ ВИДЕОСТУДИЯ","00",(60,190,255),(145,85,255),"⚡ CLIP STUDIO | VIDEO LAB\n\nТвоя монтажная студия прямо в Telegram!\n\n🤖 ИИ нарезка — видео по ссылке, автоматический отбор активных моментов.\n🎦 Баннер — рекламная пауза ровно в середине видео.\n🎬 Нарезка — пять вертикальных клипов с субтитрами.\n\n✨ Full HD • 9:16 • MP4\n👇 Выбери инструмент:"),
-"ai":("AI CLIPS","ИНТЕЛЛЕКТУАЛЬНАЯ НАРЕЗКА","01",(145,85,255),(35,223,236),"🤖 ИИ НАРЕЗКА | SMART CUT\n\n🔗 Отправь ссылку YouTube, VK Видео, Rutube, Vimeo или другой поддерживаемой площадки.\n⚡ Автоматический отбор активных фрагментов по звуковой активности.\n📱 5 клипов × 30 секунд • 1080×1920 • MP4.\n💬 Whisper распознаёт речь. Для иностранной речи выполняется перевод на русский через внешний сервис при его доступности.\n📩 Получи клипы в этот чат по очереди.\n\n⚠️ От 30 секунд до 2 часов. Загружай только видео, на обработку которых имеешь права. Если площадка запрещает скачивание, загрузи свой исходник через кнопку ниже."),
+"ai":("AI CLIPS","ИНТЕЛЛЕКТУАЛЬНАЯ НАРЕЗКА","01",(145,85,255),(35,223,236),"🤖 ИИ НАРЕЗКА | SMART CUT\n\n🔗 Отправь ссылку YouTube, VK Видео, Rutube, Vimeo или другой поддерживаемой площадки.\n⚡ Отбор моментов из центральной части видео по движению и звуку; пять разнесённых участков.\n📱 5 клипов × 30 секунд • 1080×1920 • MP4.\n💬 Whisper распознаёт речь. Для иностранной речи выполняется перевод на русский через внешний сервис при его доступности.\n📩 Получи клипы в этот чат по очереди.\n\n⚠️ От 30 секунд до 2 часов. Загружай только видео, на обработку которых имеешь права. Если площадка запрещает скачивание, загрузи свой исходник через кнопку ниже."),
 "banner":("BANNER LAB","РЕКЛАМНАЯ ПАУЗА","02",(255,76,115),(255,167,59),"🎦 БАННЕР | AD BREAK\n\n📥 Отправь основное видео. Реклама вставляется точно на отметке 50% длительности.\n⏸ Оригинал остановится, прозвучит реклама, затем основное видео продолжится.\n🔊 Звук оригинала и рекламы сохраняется.\n🎞 Пропорции исходного видео сохраняются.\n\n🎯 Реклама NEOPY уже встроена. Отправь только основное видео. Реклама появится поверх остановленного кадра по центру; исходное разрешение сохраняется."),
 "cut":("QUICK CUT","ВИДЕО В ПЯТЬ КЛИПОВ","03",(22,225,164),(34,139,255),"🎬 НАРЕЗКА | SHORTS FACTORY\n\n📥 Отправь видео или MP4-документ длительностью от 30 секунд до двух часов.\n✂️ Пять распределённых по времени роликов по 30 секунд.\n📱 1080×1920 • 9:16 • MP4 • 30 FPS.\n💬 Русские субтитры с распознаванием речи.\n📩 Пять отдельных видео прямо в чате.\n\n⚠️ Telegram ограничивает скачивание ботом файла до 20 МБ. Для больших видео нажми «Загрузить большой файл».")}
 def picture(mode):
@@ -113,7 +113,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 3.0",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 3.1",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -292,25 +292,29 @@ def download_url(url,folder,hq=False):
         except RuntimeError as e: logging.warning("Full download failed: %s",str(e)[:160])
     raise RuntimeError("Полный файл не получен.")
 def section_starts(meta,dur):
+    # Choose one moment per separated zone. Never use opening/closing chapters as a fallback.
+    slots=studio.middle_slots(dur,30,5)
     ranked=[]
     for point in meta.get("heatmap") or []:
         try:
-            s=max(0,min(dur-30,(float(point["start_time"])+float(point["end_time"]))/2-15))
-            ranked.append((float(point["value"]),s))
+            start=(float(point["start_time"])+float(point["end_time"]))/2-15
+            score=float(point["value"])
+            if math.isfinite(start) and math.isfinite(score): ranked.append((start,score))
         except (KeyError,ValueError,TypeError): continue
     chosen=[]
-    for _,s in sorted(ranked,reverse=True):
-        if all(abs(s-t)>=30 for t in chosen): chosen.append(s)
-        if len(chosen)==5: return sorted(chosen)
-    for chapter in meta.get("chapters") or []:
-        try: s=max(0,min(dur-30,float(chapter["start_time"])))
-        except (KeyError,ValueError,TypeError): continue
-        if all(abs(s-t)>=30 for t in chosen): chosen.append(s)
-        if len(chosen)==5: return sorted(chosen)
-    for s in even(dur):
-        if all(abs(s-t)>=30 for t in chosen): chosen.append(s)
-        if len(chosen)==5: return sorted(chosen)
-    return even(dur)
+    for lo,center,hi in slots:
+        options=[(score,-abs(start-center),start) for start,score in ranked if lo<=start<=hi]
+        if options: start=max(options)[2]
+        else:
+            chapters=[]
+            for chapter in meta.get("chapters") or []:
+                try:
+                    start=float(chapter["start_time"])
+                    if lo<=start<=hi: chapters.append(start)
+                except (KeyError,ValueError,TypeError): continue
+            start=min(chapters,key=lambda x:abs(x-center)) if chapters else center
+        chosen.append(round(start,3))
+    return chosen
 def download_section(url,folder,start,duration,express=False):
     end=min(duration,start+31)
     for fmt in (source_formats(True) if express else source_formats(False)[:2]):
@@ -329,44 +333,12 @@ def even(dur):
     if dur<30: raise RuntimeError("Для 30-секундных клипов исходник должен быть не короче 30 секунд.")
     return [round((dur-30)*i/4,3) for i in range(5)]
 def smart(src,dur,audio):
-    fallback=even(dur)
-    if not audio or dur<150: return fallback
-    if dur>600:
-        # Bounded sampling avoids decoding hours of audio before the first clip.
-        scores=[]
-        for i in range(12):
-            start=(dur-30)*i/11
-            try:
-                raw=ff("-ss",start,"-i",src,"-t","5","-vn","-ac","1","-ar","4000","-f","s16le","pipe:1",timeout=30)
-                samples=array("h",raw[:len(raw)//2*2])[::16]
-                if samples: scores.append((math.sqrt(sum(x*x for x in samples)/len(samples)),start))
-            except RuntimeError: continue
-        selected=[]
-        for _,start in sorted(scores,reverse=True):
-            if all(abs(start-x)>=30 for x in selected): selected.append(start)
-            if len(selected)==5: return sorted(selected)
-        return fallback
-    p=subprocess.Popen(["ffmpeg","-v","error","-nostdin","-threads","1","-i",str(src),"-vn","-ac","1","-ar","8000","-f","s16le","pipe:1"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-    energy=[]
-    try:
-        while len(energy)<int(dur)+2:
-            block=p.stdout.read(16000)
-            if not block: break
-            samples=array("h",block[:len(block)//2*2])[::20]
-            if samples: energy.append(math.sqrt(sum(x*x for x in samples)/len(samples)))
-    finally:
-        if p.poll() is None: p.terminate()
-        try: p.wait(timeout=10)
-        except subprocess.TimeoutExpired: p.kill()
-    ranks=[]
-    for s in range(0,min(len(energy)-29,int(dur-30)+1),5):
-        e=energy[s:s+30]
-        ranks.append((sum(x>300 for x in e)/30*3+math.log1p(sum(e)/30)/5,s))
-    selected=[]
-    for _,s in sorted(ranks,reverse=True):
-        if all(abs(s-x)>=30 for x in selected): selected.append(float(s))
-        if len(selected)==5: break
-    return sorted(selected) if len(selected)==5 else fallback
+    # Analyze actual visual change and audio in each middle zone, including silent videos.
+    profile=dict(studio.DEFAULT,count=5,length=30,viral=True,score=False)
+    return [start for start,_ in studio.choose(__import__(__name__),src,dur,audio,profile)]
+def timestamp(start):
+    sec=max(0,int(start)); h,sec=divmod(sec,3600); m,sec=divmod(sec,60)
+    return f"{h:02d}:{m:02d}:{sec:02d}"
 def tc(ms):
     h,ms=divmod(max(0,int(ms)),3600000); m,ms=divmod(ms,60000); s,ms=divmod(ms,1000)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
@@ -528,6 +500,9 @@ def render_batch(chat,src,starts,folder,audio,express=False):
         pending=None
         for i,start in enumerate(starts,1):
             artifact=encode_express(src,start,i,folder,audio) if express else encode_one(chat,src,start,start,i,folder,audio)
+            if express:
+                output,caption,sub=artifact
+                artifact=(output,caption+"\n⏱ Исходник: "+timestamp(start),sub)
             if pending is not None: pending.result(); sent+=1
             pending=pool.submit(deliver_one,chat,artifact)
         if pending is not None: pending.result(); sent+=1
@@ -558,16 +533,18 @@ def work(chat,mode,source,fid):
                 except PlatformAccessError: raise
                 except RuntimeError: pass
             if src is None:
-                send(chat,"✂️ Режим фрагментов: получаю только нужные участки видео. Моменты выбираются по главам и популярности, если площадка их сообщает; иначе равномерно.")
+                send(chat,"✂️ Режим фрагментов: получаю только нужные участки видео. Выбираю пять разнесённых участков центральной части, учитывая популярность и главы, если площадка их сообщает.")
                 starts=section_starts(meta,duration)
                 part=folder/"section"; part.mkdir()
                 sent=0
                 try:
                     for i,start in enumerate(starts,1):
-                        send(chat,f"📥 Загружаю фрагмент {i}/5…")
+                        send(chat,f"📥 Фрагмент {i}/5 • исходный тайм-код {timestamp(start)}…")
                         segment=download_section(source,part,start,duration,express=express)
                         _,audio,_,_=probe(segment)
-                        if express: deliver_one(chat,encode_express(segment,0,i,folder,audio))
+                        if express:
+                            out,caption,sub=encode_express(segment,0,i,folder,audio)
+                            deliver_one(chat,(out,caption+"\n⏱ Исходник: "+timestamp(start),sub))
                         else: render_one(chat,segment,0,start,i,folder,audio)
                         sent+=1
                 except PlatformAccessError: raise
@@ -586,7 +563,7 @@ def work(chat,mode,source,fid):
             send(chat,"🎦 Вставляю рекламу ровно посередине…"); insert(chat,src,ad,folder); return
         if mode in ("express","ai_express"):
             send(chat,"⚡ Видео получено. Обрезаю пять фрагментов до 1080×1920 и создаю субтитры…")
-            starts=section_starts(meta,dur) if mode=="ai_express" and "meta" in locals() else (smart(src,dur,audio) if mode=="ai_express" else even(dur))
+            starts=smart(src,dur,audio) if mode=="ai_express" else even(dur)
             render_batch(chat,src,starts,folder,audio,express=True); return
         send(chat,"🔎 Видео получено. Выбираю моменты и распознаю речь.")
         starts=smart(src,dur,audio) if mode=="ai" else even(dur)
@@ -638,7 +615,7 @@ def browser_upload(ticket):
     chat,mode,expires=data
     limit=upload_limit(mode)
     if request.method=="GET":
-        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 3.0</h1><p>Загрузить исходное видео</p><small>До __LIMIT_GB__ ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
+        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 3.1</h1><p>Загрузить исходное видео</p><small>До __LIMIT_GB__ ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
 const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=__LIMIT_BYTES__;
 const uploadPath=location.pathname.replace(/\/+$/,'');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -785,7 +762,7 @@ def handle(u):
         if studio.callback(__import__(__name__),chat,mode): return
         if mode=="setbanner": modes[chat]="banner"; show(chat,"banner")
         elif mode=="ai_express":
-            modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять моментов по главам и популярности (если доступны), иначе равномерно. Для своего файла — анализ звуковой активности. Пять фрагментов по 30 секунд, вертикальная обрезка 1080×1920 (9:16), улучшенное качество HQ, автоматические русские субтитры при наличии речи. Для лучшей детализации выбирается доступный источник высокого разрешения. Время скачивания зависит от площадки.",back(mode))
+            modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять разнесённых моментов из центральной части видео. Для длинных ссылок использую популярность и главы при наличии; для файла — движение и звук. Пять фрагментов по 30 секунд, вертикальная обрезка 1080×1920 (9:16), улучшенное качество HQ, автоматические русские субтитры при наличии речи. Для лучшей детализации выбирается доступный источник высокого разрешения. Время скачивания зависит от площадки.",back(mode))
         elif mode=="express":
             modes[chat]=mode; send(chat,"⚡ ЭКСПРЕСС\n\n5 фрагментов по 30 секунд. Вертикальная обрезка 1080×1920 (9:16) без растягивания. Автоматические русские субтитры при наличии речи. Для максимальной скорости отправь MP4 с H.264/AAC. Время передачи файла и серверная нагрузка могут увеличить обработку.",back("express"))
         elif mode in SCREENS: modes[chat]=mode; show(chat,mode)

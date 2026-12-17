@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="3.0.0"
+    assert client.get("/healthz").json["version"]=="3.1.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -45,8 +45,8 @@ with module.app.test_client() as client:
     Path(module.partial_uploads.pop(ticket)["path"]).unlink()
 print("2 GiB chunk upload tests passed")
 
-assert module.section_starts({},150)==[0,30,60,90,120]
-assert module.section_starts({"heatmap":[{"start_time":s,"end_time":s+30,"value":1} for s in (10,50,90,130,170)]},220)==[10,50,90,130,170]
+assert module.section_starts({},150)==[30,45,60,75,90]
+assert module.section_starts({"heatmap":[{"start_time":s,"end_time":s+30,"value":1} for s in (10,50,90,130,170)]},220)==[44,69.5,95,120.5,146]
 try:
     module.platform_error("HTTP Error 403")
 except module.PlatformAccessError: pass
@@ -99,7 +99,7 @@ from unittest.mock import patch
 with patch.object(module,"video_metadata",return_value=({},150)), patch.object(module,"download_url",return_value=Path("mock.mp4")), patch.object(module,"probe",return_value=(150,False,1280,720)), patch.object(module,"render_batch") as batch, patch.object(module,"send"):
     module.work(1,"ai_express","https://youtu.be/0vvI_H0_YhE",None)
     assert batch.call_args.kwargs["express"] is True
-    assert batch.call_args.args[2]==[0,30,60,90,120]
+    assert batch.call_args.args[2]==[30,45,60,75,90]
 print("AI express routing and link processing tests passed")
 
 with module.app.test_client() as client:
@@ -214,3 +214,18 @@ with tempfile.TemporaryDirectory() as tmp:
         assert studio.callback(module,123,"st_0_format")
         assert studio.snapshot(123)["format"]=="16:9"
 print("Studio PRO profile, custom cuts and real render tests passed")
+
+# Middle-zone guarantees: opening/closing peaks cannot win, even with no metadata.
+for duration in (30,40,60,150,300,1200,7200):
+    starts=module.section_starts({"heatmap":[{"start_time":0,"end_time":30,"value":9999},{"start_time":duration-30,"end_time":duration,"value":9999}]},duration)
+    assert len(starts)==5 and starts==sorted(starts)
+    assert all(0<=s<=duration-30+.001 for s in starts)
+    if duration>=50:
+        assert starts[0]>=duration*.2-.001 and starts[-1]+30<=duration*.8+.001
+    if duration>=250: assert all(y-x>=30-.001 for x,y in zip(starts,starts[1:]))
+with patch.object(studio,"activity_score",side_effect=lambda a,src,dur,audio,start,length: 100 if int(start)%2==0 else 0):
+    moments=module.smart(Path("mock.mp4"),1200,False)
+    assert len(moments)==5 and moments[0]>=240 and moments[-1]+30<=960
+    assert all(y-x>=30 for x,y in zip(moments,moments[1:]))
+assert module.timestamp(3661)=="01:01:01"
+print("Middle-zone selection, opening exclusion, diversity and timestamp tests passed")
