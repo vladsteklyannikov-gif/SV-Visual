@@ -22,7 +22,7 @@ CHUNK_DEFAULT=1024*1024
 UPLOAD_TTL=7200
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.10.0"
+VERSION="2.11.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -104,7 +104,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 2.10",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 2.11",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -268,9 +268,13 @@ def download_attempt(url,folder,fmt,span=None,express=False):
     p=ytdlp_call(args,url,720 if span is None else 240)
     if p.returncode==0: return downloaded_path(p,folder)
     return None
-def download_url(url,folder):
+def source_formats(hq=False):
+    if hq:
+        return ["bv*[height<=2160][vcodec^=avc]+ba/b[height<=2160][vcodec^=avc]/bv*[height<=2160]+ba/b[height<=2160]", "bv*[height<=1080]+ba/b[height<=1080]", "bv*[height<=720]+ba/b[height<=720]", "bv*+ba/b"]
+    return ["b[height<=720]/bv*[height<=720]+ba/b","bv*[height<=480]+ba/b[height<=480]/b","w"]
+def download_url(url,folder,hq=False):
     if not allowed(url): raise RuntimeError("Отправь ссылку на поддерживаемую площадку.")
-    formats=["b[height<=720]/bv*[height<=720]+ba/b","bv*[height<=480]+ba/b[height<=480]/b","w"]
+    formats=source_formats(hq)
     for fmt in formats:
         try:
             src=download_attempt(url,folder,fmt)
@@ -300,7 +304,7 @@ def section_starts(meta,dur):
     return even(dur)
 def download_section(url,folder,start,duration,express=False):
     end=min(duration,start+31)
-    for fmt in ("b[height<=720]/bv*[height<=720]+ba/b","bv*[height<=480]+ba/b[height<=480]/b"):
+    for fmt in (source_formats(True) if express else source_formats(False)[:2]):
         try:
             src=download_attempt(url,folder,fmt,(start,end),express=express)
             if src:
@@ -380,11 +384,13 @@ def subs(src,start,folder,audio):
     srt=folder/"subs.srt"
     srt.write_text("\n\n".join(f"{i}\n{tc(a)} --> {tc(b)}\n{txt}" for i,(a,b,txt) in enumerate(rows,1)),encoding="utf-8")
     return srt
-def clip(src,start,out,srt):
+def clip(src,start,out,srt,hq=False):
     # Normalize non-square pixels first, then center-crop a true 9:16 frame.
     vf="scale=w='max(2,trunc(iw*sar/2)*2)':h=ih:flags=fast_bilinear,setsar=1,crop=w='max(2,trunc(min(iw,ih*9/16)/2)*2)':h='max(2,trunc(min(ih,iw*16/9)/2)*2)':x='(iw-ow)/2':y='(ih-oh)/2',fps=30,scale=1080:1920:flags=fast_bilinear,setsar=1"
+    if hq: vf=vf.replace("flags=fast_bilinear","flags=lanczos")
     if srt: vf+=",subtitles="+str(srt)+":force_style='FontName=DejaVu Sans,FontSize=17,PrimaryColour=&H00FFFFFF,OutlineColour=&H00101010,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=30,Bold=1'"
-    ff("-ss",start,"-i",src,"-t","30","-map","0:v:0","-map","0:a:0?","-vf",vf,"-c:v","libx264","-threads","1","-preset","ultrafast","-tune","zerolatency","-pix_fmt","yuv420p","-b:v","1800k","-maxrate","2200k","-bufsize","4400k","-c:a","aac","-b:a","96k","-movflags","+faststart",out)
+    encoding=["-preset","veryfast","-crf","18","-maxrate","12M","-bufsize","24M","-profile:v","high","-b:a","192k"] if hq else ["-preset","ultrafast","-tune","zerolatency","-b:v","1800k","-maxrate","2200k","-bufsize","4400k","-b:a","96k"]
+    ff("-ss",start,"-i",src,"-t","30","-map","0:v:0","-map","0:a:0?","-vf",vf,"-c:v","libx264","-threads","1","-pix_fmt","yuv420p","-c:a","aac",*encoding,"-movflags","+faststart",out)
 def transfer_result(chat,path,caption):
     if not PUBLIC: raise RuntimeError("Результат больше лимита Telegram.")
     key=secrets.token_urlsafe(24); dst=RESULT_DIR/(key+".mp4")
@@ -493,17 +499,17 @@ def encode_express(src,start,i,folder,audio):
     except Exception as e:
         logging.warning("Express subtitle generation failed: %s",type(e).__name__)
         srt=None; subtitle_error=True
-    try: clip(src,start,out,srt)
+    try: clip(src,start,out,srt,hq=True)
     except RuntimeError:
         if not srt: raise
         logging.warning("Express subtitle rendering failed; retrying without subtitles")
         srt=None; subtitle_error=True
-        clip(src,start,out,None)
+        clip(src,start,out,None,hq=True)
     dur,_,w,h=probe(out)
     if (w,h)!=(1080,1920): raise RuntimeError("Не удалось сформировать вертикальное видео.")
     status="⚠️ Субтитры не удалось создать" if subtitle_error else ("💬 Русские субтитры" if srt else "🔇 Речь не обнаружена — субтитры отсутствуют")
     logging.info("Express clip %d encoded in %.2fs; subtitles=%s",i,time.monotonic()-began,bool(srt))
-    return out,f"⚡ Экспресс {i}/5\n1080×1920 • 9:16 • {dur:.1f} с\n{status}",sub
+    return out,f"⚡ Экспресс {i}/5\n1080×1920 • 9:16 • HQ • {dur:.1f} с\n{status}",sub
 def render_batch(chat,src,starts,folder,audio,express=False):
     # Single encoder plus one network uploader. Keep memory and disk bounded.
     began=time.monotonic(); sent=0
@@ -531,13 +537,13 @@ def work(chat,mode,source,fid):
             except PlatformAccessError: raise
             except RuntimeError:
                 send(chat,"🔄 Метаданные недоступны. Пробую обычную загрузку и проверку длительности файла.")
-                src=download_url(source,full)
+                src=download_url(source,full,hq=express)
                 dur,audio,_,_=probe(src)
                 render_batch(chat,src,smart(src,dur,audio),folder,audio,express=express); return
             # For long videos try the range engine first to avoid downloading gigabytes.
             src=None
             if duration<=600:
-                try: src=download_url(source,full)
+                try: src=download_url(source,full,hq=express)
                 except PlatformAccessError: raise
                 except RuntimeError: pass
             if src is None:
@@ -557,7 +563,7 @@ def work(chat,mode,source,fid):
                 except RuntimeError:
                     if sent: raise RuntimeError(f"Отправлено {sent} из 5 клипов. Остальные фрагменты недоступны. Загрузи исходник через браузер.")
                     send(chat,"🔄 Площадка не поддерживает частичную загрузку. Пробую полный файл.")
-                    src=download_url(source,full)
+                    src=download_url(source,full,hq=express)
                 if sent==5:
                     send(chat,f"✨ Готово! Все пять клипов отправлены.\n⏱ Загрузка фрагментов и обработка: {time.monotonic()-began:.1f} с.",menu()); return
         else: src=folder/"source.mp4"; download(source,src)
@@ -611,7 +617,7 @@ def browser_upload(ticket):
     data=read_upload_ticket(ticket)
     if not data: return "Ссылка недействительна или истекла. Открой новую в Telegram.",410
     if request.method=="GET":
-        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.10</h1><p>Загрузить исходное видео</p><small>До 2 ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
+        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.11</h1><p>Загрузить исходное видео</p><small>До 2 ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
 const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=2147483648;
 const uploadPath=location.pathname.replace(/\/+$/,'');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -742,7 +748,7 @@ def handle(u):
         if mode.startswith("upload_") and mode[7:] in ("ai","cut","banner","express","ai_express"): upload_link(chat,mode[7:]); return
         if mode=="setbanner": modes[chat]="banner"; show(chat,"banner")
         elif mode=="ai_express":
-            modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять моментов по главам и популярности (если доступны), иначе равномерно. Для своего файла — анализ звуковой активности. Пять фрагментов по 30 секунд, вертикальная обрезка 1080×1920 (9:16), автоматические русские субтитры при наличии речи. Время скачивания зависит от площадки.",back(mode))
+            modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять моментов по главам и популярности (если доступны), иначе равномерно. Для своего файла — анализ звуковой активности. Пять фрагментов по 30 секунд, вертикальная обрезка 1080×1920 (9:16), улучшенное качество HQ, автоматические русские субтитры при наличии речи. Для лучшей детализации выбирается доступный источник высокого разрешения. Время скачивания зависит от площадки.",back(mode))
         elif mode=="express":
             modes[chat]=mode; send(chat,"⚡ ЭКСПРЕСС\n\n5 фрагментов по 30 секунд. Вертикальная обрезка 1080×1920 (9:16) без растягивания. Автоматические русские субтитры при наличии речи. Для максимальной скорости отправь MP4 с H.264/AAC. Время передачи файла и серверная нагрузка могут увеличить обработку.",back("express"))
         elif mode in SCREENS: modes[chat]=mode; show(chat,mode)

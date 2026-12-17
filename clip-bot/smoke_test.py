@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.10.0"
+    assert client.get("/healthz").json["version"]=="2.11.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -163,3 +163,15 @@ with module.app.test_client() as client:
         assert path.stat().st_size==total
         path.unlink()
 print("Browser upload larger than 1 MiB, queue retry and idempotent completion tests passed")
+
+assert "2160" in module.source_formats(True)[0] and "1080" in module.source_formats(True)[1]
+with patch.object(module,"ff") as ff_mock:
+    module.clip(Path("source.mp4"),0,Path("clip.mp4"),None,hq=True)
+    args=ff_mock.call_args.args
+    assert "18" in args and "-crf" in args and "12M" in args and "192k" in args
+    assert "lanczos" in args[args.index("-vf")+1]
+    assert "1800k" not in args and "ultrafast" not in args
+with patch.object(module,"video_metadata",return_value=({},150)), patch.object(module,"download_url",return_value=Path("mock.mp4")) as dl, patch.object(module,"probe",return_value=(150,False,1280,720)), patch.object(module,"render_batch"), patch.object(module,"send"):
+    module.work(1,"ai_express","https://youtu.be/0vvI_H0_YhE",None)
+    assert dl.call_args.kwargs["hq"] is True
+print("HQ source selection and encoder settings tests passed")
