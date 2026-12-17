@@ -17,12 +17,17 @@ SECRET=hmac.new(TOKEN.encode(),b"clipstudio-hook",hashlib.sha256).hexdigest()
 PUBLIC=os.getenv("RENDER_EXTERNAL_URL","").rstrip("/")
 MAX=20*1024*1024
 UPLOAD_MAX=2*1024*1024*1024
+LARGE_UPLOAD_MAX=20*1024*1024*1024
+LARGE_UPLOAD_MODES=("ai_express","banner")
+def upload_limit(mode): return LARGE_UPLOAD_MAX if mode in LARGE_UPLOAD_MODES else UPLOAD_MAX
+def upload_gb(mode): return upload_limit(mode)//(1024**3)
 CHUNK_MAX=8*1024*1024
 CHUNK_DEFAULT=1024*1024
 UPLOAD_TTL=7200
+LARGE_UPLOAD_TTL=86400
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.11.0"
+VERSION="2.12.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -37,13 +42,14 @@ UPLOAD_MODES=("ai","cut","banner","express","ai_express")
 # Stable signing key survives Render process restarts; distinct from the Telegram webhook secret.
 UPLOAD_SIGNER=URLSafeTimedSerializer(hmac.new(TOKEN.encode(),b"clipstudio-upload-v1",hashlib.sha256).hexdigest() if TOKEN else secrets.token_hex(32),salt="upload-ticket-v1",signer_kwargs={"digest_method":hashlib.sha256})
 upload_slots=threading.BoundedSemaphore(1)
-def make_upload_ticket(chat,mode,ttl=UPLOAD_TTL):
+def make_upload_ticket(chat,mode,ttl=None):
+    if ttl is None: ttl=LARGE_UPLOAD_TTL if mode in LARGE_UPLOAD_MODES else UPLOAD_TTL
     if mode not in UPLOAD_MODES: raise ValueError("Invalid upload mode")
     return UPLOAD_SIGNER.dumps({"c":int(chat),"m":mode,"e":int(time.time())+ttl,"n":secrets.token_urlsafe(18)})
 def read_upload_ticket(ticket):
     if len(ticket)>1024: return None
     try:
-        p=UPLOAD_SIGNER.loads(ticket,max_age=UPLOAD_TTL)
+        p=UPLOAD_SIGNER.loads(ticket,max_age=LARGE_UPLOAD_TTL)
         chat,mode,expires=p["c"],p["m"],p["e"]
         if type(chat) is not int or chat<=0 or mode not in UPLOAD_MODES or type(expires) is not int or expires<=time.time(): return None
         return chat,mode,expires
@@ -104,12 +110,12 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 2.11",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 2.12",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
     d.text((83,424),b,font=ImageFont.truetype(FONT,24),fill=(190,224,201))
-    labels={"home":("VIDEO TOOLS","2 GB","FULL HD"),"ai":("SMART CUT","5 × 30 SEC","RU SUBS"),"banner":("OVERLAY","HIGH QUALITY","ORIGINAL SIZE"),"cut":("9:16","1080P","RU SUBS")}
+    labels={"home":("VIDEO TOOLS","20 GB*","FULL HD"),"ai":("SMART CUT","5 × 30 SEC","RU SUBS"),"banner":("OVERLAY","HIGH QUALITY","ORIGINAL SIZE"),"cut":("9:16","1080P","RU SUBS")}
     x=82
     for label in labels[mode]:
         font=ImageFont.truetype(FONT,16); w=int(d.textlength(label,font=font))+30
@@ -234,7 +240,7 @@ def video_metadata(url):
     if meta.get("is_live") or not 30<=duration<=7200: raise RuntimeError("Поддерживаются записанные видео от 30 секунд до 2 часов.")
     logging.info("Video metadata: duration=%.1f formats=%d",duration,len(meta.get("formats") or []))
     return meta,duration
-def downloaded_path(p,folder):
+def downloaded_path(p,folder,max_bytes=UPLOAD_MAX):
     # The print hook reports the real final name even after merging or remuxing.
     root=folder.resolve()
     paths=[]
@@ -249,24 +255,24 @@ def downloaded_path(p,folder):
     for f in paths:
         try:
             if f.resolve().parent!=root or not f.is_file() or f.suffix.lower() not in (".mp4",".webm",".mkv",".mov",".avi",".m4v",".ts",".flv",".mpeg",".mpg"): continue
-            if 0<f.stat().st_size<=UPLOAD_MAX: candidates.append(f)
+            if 0<f.stat().st_size<=max_bytes: candidates.append(f)
         except OSError: continue
     for f in sorted(set(candidates),key=lambda x:x.stat().st_size,reverse=True):
         try: probe(f); return f
         except RuntimeError: continue
     logging.warning("No usable media after yt-dlp; files=%s; stdout=%s",[(f.suffix,f.stat().st_size) for f in folder.iterdir() if f.is_file()],re.sub(r"https?://\S+","[url]",stdout[-400:]))
     return None
-def download_attempt(url,folder,fmt,span=None,express=False):
+def download_attempt(url,folder,fmt,span=None,express=False,max_bytes=UPLOAD_MAX):
     if shutil.disk_usage(folder).free<128*1024*1024: raise RuntimeError("Недостаточно места для видео.")
     for f in folder.iterdir():
         if f.is_file(): f.unlink()
-    args=["--no-simulate","--print","after_move:%(filepath)j","--max-filesize","2G","--merge-output-format","mkv","-f",fmt,"-o",str(folder/"media.%(ext)s")]
+    args=["--no-simulate","--print","after_move:%(filepath)j","--max-filesize",str(max_bytes),"--merge-output-format","mkv","-f",fmt,"-o",str(folder/"media.%(ext)s")]
     if span is not None:
         start,end=span
         args+=["--download-sections",f"*{start:.3f}-{end:.3f}"]
         if not express: args+=["--force-keyframes-at-cuts"]
     p=ytdlp_call(args,url,720 if span is None else 240)
-    if p.returncode==0: return downloaded_path(p,folder)
+    if p.returncode==0: return downloaded_path(p,folder,max_bytes)
     return None
 def source_formats(hq=False):
     if hq:
@@ -277,7 +283,7 @@ def download_url(url,folder,hq=False):
     formats=source_formats(hq)
     for fmt in formats:
         try:
-            src=download_attempt(url,folder,fmt)
+            src=download_attempt(url,folder,fmt,max_bytes=LARGE_UPLOAD_MAX if hq else UPLOAD_MAX)
             if src: return src
         except PlatformAccessError: raise
         except RuntimeError as e: logging.warning("Full download failed: %s",str(e)[:160])
@@ -306,7 +312,7 @@ def download_section(url,folder,start,duration,express=False):
     end=min(duration,start+31)
     for fmt in (source_formats(True) if express else source_formats(False)[:2]):
         try:
-            src=download_attempt(url,folder,fmt,(start,end),express=express)
+            src=download_attempt(url,folder,fmt,(start,end),express=express,max_bytes=LARGE_UPLOAD_MAX if express else UPLOAD_MAX)
             if src:
                 actual,_,_,_=probe(src)
                 # Refuse a whole-file response or truncated clip: the section engine must actually return a range.
@@ -604,21 +610,28 @@ def submit(chat,mode,source,fid=None,notify=True,keep_on_failure=False):
     if not accepted and isinstance(source,dict) and not keep_on_failure: Path(source["path"]).unlink(missing_ok=True)
     if notify: send(chat,result)
     return accepted
+def upload_space_required(mode,total,offset=0):
+    # Banner keeps normalized parts and a concatenated output alongside the input.
+    # This is an estimate, not an upper bound on the encoded result.
+    extra=2*total if mode=="banner" else 512*1024*1024
+    return max(0,total-offset)+extra+DISK_RESERVE
 def upload_link(chat,mode):
     if not PUBLIC: send(chat,"Загрузка через браузер пока недоступна.",back(mode)); return
     if mode=="banner" and not Path("/app/banner.mp4").exists():
         send(chat,"Встроенный рекламный файл отсутствует.",back(mode)); return
     with lock: cleanup_uploads()
     ticket=make_upload_ticket(chat,mode)
-    send(chat,"📤 Персональная ссылка действительна 2 часа и сохраняет силу после перезапуска приложения. Выбери видео до 2 ГБ, дождись окончания загрузки. Результат придёт в этот чат. Не пересылай ссылку другим.",{"inline_keyboard":[[{"text":"Открыть загрузчик видео","url":PUBLIC+"/upload/"+ticket}],[{"text":"🏠 Главное меню","callback_data":"home"}]]})
+    send(chat,f"📤 Персональная ссылка действительна {24 if mode in LARGE_UPLOAD_MODES else 2} часа и сохраняет силу после перезапуска приложения. Выбери видео до {upload_gb(mode)} ГБ. Длительность до 2 часов. Перед загрузкой проверяется свободное место. Результат придёт в этот чат. Не пересылай ссылку другим.",{"inline_keyboard":[[{"text":"Открыть загрузчик видео","url":PUBLIC+"/upload/"+ticket}],[{"text":"🏠 Главное меню","callback_data":"home"}]]})
 
 @app.route("/upload/<ticket>",methods=["GET","POST"],strict_slashes=False)
 def browser_upload(ticket):
     data=read_upload_ticket(ticket)
     if not data: return "Ссылка недействительна или истекла. Открой новую в Telegram.",410
+    chat,mode,expires=data
+    limit=upload_limit(mode)
     if request.method=="GET":
-        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.11</h1><p>Загрузить исходное видео</p><small>До 2 ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
-const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=2147483648;
+        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.12</h1><p>Загрузить исходное видео</p><small>До __LIMIT_GB__ ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
+const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=__LIMIT_BYTES__;
 const uploadPath=location.pathname.replace(/\/+$/,'');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 function http(method,path,body,onprogress){
@@ -641,12 +654,13 @@ function state(){return http('GET',uploadPath+'/status?t='+Date.now(),null)}
 function progress(n,total){p.value=Math.min(100,n/total*100);s.textContent='Загрузка: '+p.value.toFixed(1)+'% • '+(n/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' МБ'}
 f.onchange=()=>{const v=f.files[0];p.value=0;s.textContent=v?'Выбрано '+(v.size/1048576).toFixed(1)+' МБ. Нажми «Загрузить и обработать».':'Выбери видео.'};
 b.onclick=async()=>{
-  const v=f.files[0];if(!v||v.size<1||v.size>MAX){s.textContent='Выбери видео до 2 ГБ.';return}
+  const v=f.files[0];if(!v||v.size<1||v.size>MAX){s.textContent='Выбери видео до __LIMIT_GB__ ГБ.';return}
   b.disabled=true;f.disabled=true;s.textContent='Подключаюсь к серверу…';
   let completed=false;
   try{
     let st=await state(),offset=st.offset,failures=0;
     let chunk=Math.min(st.chunk_size||1048576,1048576);
+    if(!st.complete){s.textContent="Проверяю место на сервере…";await http("POST",uploadPath+"?preflight=1&total="+v.size,null)}
     if(st.total&&st.total!==v.size)throw Error('Размер выбранного файла отличается. Выбери прежний файл или открой новую ссылку.');
     while(!st.complete){
       try{
@@ -673,9 +687,21 @@ b.onclick=async()=>{
   finally{if(!completed){b.disabled=false;f.disabled=false}}
 };
 </script></html>"""
+        html=html.replace("__LIMIT_GB__",str(upload_gb(mode))).replace("__LIMIT_BYTES__",str(limit))
         return Response(html,mimetype="text/html",headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY"})
     # Set this before accessing the request body, while keeping the webhook limit unchanged.
     request.max_content_length=CHUNK_MAX
+    if request.args.get("preflight")=="1":
+        try: total=int(request.args.get("total","0"))
+        except ValueError: return "Неверный размер.",400
+        if not 0<total<=limit: return f"Лимит {upload_gb(mode)} ГБ.",413
+        with lock:
+            st=partial_uploads.get(ticket)
+            offset=st["offset"] if st else 0
+        required=upload_space_required(mode,total,offset)
+        free=shutil.disk_usage(tempfile.gettempdir()).free
+        if free<required: return f"Недостаточно места: нужно {required/1024**3:.1f} ГБ, доступно {free/1024**3:.1f} ГБ. Уменьши файл или увеличь диск сервера.",507
+        return {"ok":True,"free":free,"required":required}
     finishing=request.args.get("finish")=="1"
     if not finishing:
         try:
@@ -683,7 +709,7 @@ b.onclick=async()=>{
             length=int(request.args.get("length",str(request.content_length or 0)))
         except ValueError: return "Неверные параметры загрузки.",400
         if request.content_length is not None and request.content_length!=length: return "Размер блока не совпадает.",400
-        if not 0<total<=UPLOAD_MAX or not 0<length<=CHUNK_MAX or offset<0 or offset+length>total: return "Некорректный размер. Максимум 2 ГБ, блок до 8 МБ.",413
+        if not 0<total<=limit or not 0<length<=CHUNK_MAX or offset<0 or offset+length>total: return f"Некорректный размер. Максимум {upload_gb(mode)} ГБ, блок до 8 МБ.",413
     if not upload_slots.acquire(blocking=False): return "Другой блок загружается.",429
     try:
         chat,mode,expires=data
@@ -697,7 +723,7 @@ b.onclick=async()=>{
             if st is None:
                 if offset!=0: return "Сервер перезапустился; загрузка продолжится с начала.",409
                 if len(partial_uploads)>=100: return "Слишком много активных загрузок.",429
-                if shutil.disk_usage(tempfile.gettempdir()).free<total+DISK_RESERVE: return "Недостаточно места на бесплатном сервере.",507
+                if shutil.disk_usage(tempfile.gettempdir()).free<upload_space_required(mode,total,0): return "Недостаточно места на сервере для исходника и обработки.",507
                 fd,path=tempfile.mkstemp(prefix="clip-upload-",suffix=".mp4"); os.close(fd)
                 st={"path":path,"total":total,"offset":0,"complete":False,"expires":expires}; partial_uploads[ticket]=st
             if total!=st["total"]: return "Размер файла изменился.",409
@@ -706,7 +732,7 @@ b.onclick=async()=>{
             if current==total: return finalize_upload(ticket,st,chat,mode)
             return {"offset":current,"total":total,"complete":False}
         if offset!=current: return "Неверная позиция блока. Повтори загрузку.",409
-        if shutil.disk_usage(tempfile.gettempdir()).free<length+DISK_RESERVE: return "На сервере закончилось место.",507
+        if shutil.disk_usage(tempfile.gettempdir()).free<upload_space_required(mode,total,current): return "На сервере недостаточно места для завершения загрузки и обработки.",507
         received=0
         with open(st["path"],"r+b") as file:
             file.seek(current)
@@ -733,11 +759,13 @@ def finalize_upload(ticket,st,chat,mode):
     return {"offset":st["total"],"total":st["total"],"complete":True}
 @app.get("/upload/<ticket>/status",strict_slashes=False)
 def upload_status(ticket):
-    if not read_upload_ticket(ticket): abort(410)
+    data=read_upload_ticket(ticket)
+    if not data: abort(410)
+    mode=data[1]
     with lock:
         st=partial_uploads.get(ticket)
-        if not st: return {"offset":0,"total":0,"complete":False,"chunk_size":CHUNK_DEFAULT}
-        return {"offset":st["offset"],"total":st["total"],"complete":st["complete"],"chunk_size":CHUNK_DEFAULT}
+        if not st: return {"offset":0,"total":0,"complete":False,"chunk_size":CHUNK_DEFAULT,"max_bytes":upload_limit(mode)}
+        return {"offset":st["offset"],"total":st["total"],"complete":st["complete"],"chunk_size":CHUNK_DEFAULT,"max_bytes":upload_limit(mode)}
 
 def handle(u):
     cb=u.get("callback_query")
@@ -784,7 +812,7 @@ def update_worker():
         finally: updates.task_done()
 @app.get("/")
 @app.get("/healthz")
-def health(): return {"status":"ok","version":VERSION,"telegram_configured":bool(TOKEN),"banner_ready":Path("/app/banner.mp4").exists(),"upload_max_bytes":UPLOAD_MAX,"queue":jobs.qsize()}
+def health(): return {"status":"ok","version":VERSION,"telegram_configured":bool(TOKEN),"banner_ready":Path("/app/banner.mp4").exists(),"upload_max_bytes":UPLOAD_MAX,"large_upload_max_bytes":LARGE_UPLOAD_MAX,"upload_limits":{m:upload_limit(m) for m in UPLOAD_MODES},"queue":jobs.qsize()}
 @app.post("/telegram")
 def webhook():
     if not TOKEN: abort(503)

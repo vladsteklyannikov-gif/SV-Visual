@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.11.0"
+    assert client.get("/healthz").json["version"]=="2.12.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -175,3 +175,23 @@ with patch.object(module,"video_metadata",return_value=({},150)), patch.object(m
     module.work(1,"ai_express","https://youtu.be/0vvI_H0_YhE",None)
     assert dl.call_args.kwargs["hq"] is True
 print("HQ source selection and encoder settings tests passed")
+
+assert module.upload_limit("ai_express")==module.upload_limit("banner")==21474836480
+assert module.upload_limit("ai")==module.upload_limit("cut")==module.upload_limit("express")==2147483648
+with module.app.test_client() as client:
+    for mode in ("ai_express","banner"):
+        token=module.make_upload_ticket(777,mode)
+        prefix="/upload/"+token
+        assert client.get(prefix+"/status").json["max_bytes"]==21474836480
+        assert b"MAX=21474836480" in client.get(prefix).data
+        assert module.read_upload_ticket(token)[2]-time.time()>86000
+        assert client.post(prefix+"?offset=0&total=21474836481",data=b"abc").status_code==413
+        from collections import namedtuple
+        Disk=namedtuple("Disk","total used free")
+        with patch.object(module.shutil,"disk_usage",return_value=Disk(100*1024**3,0,100*1024**3)):
+            assert client.post(prefix+"?preflight=1&total=21474836480").status_code==200
+        with patch.object(module.shutil,"disk_usage",return_value=Disk(1,1,0)):
+            assert client.post(prefix+"?preflight=1&total=21474836480").status_code==507
+    token=module.make_upload_ticket(777,"cut")
+    assert client.get("/upload/"+token+"/status").json["max_bytes"]==2147483648
+print("Mode-specific 20 GiB limits, extended tickets and disk preflight tests passed")
