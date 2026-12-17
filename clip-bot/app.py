@@ -11,6 +11,7 @@ from itsdangerous import URLSafeTimedSerializer, BadData
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
 import studio
+import miniapp
 logging.basicConfig(level=logging.INFO)
 TOKEN=(os.getenv("BOT_TOKEN") or os.getenv("BOT-TOKEN") or "").strip()
 BASE="https://api.telegram.org/bot"+TOKEN
@@ -28,7 +29,7 @@ UPLOAD_TTL=7200
 LARGE_UPLOAD_TTL=86400
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="3.1.0"
+VERSION="3.2.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -43,10 +44,12 @@ UPLOAD_MODES=("ai","cut","banner","express","ai_express","studio","banner_pro")
 # Stable signing key survives Render process restarts; distinct from the Telegram webhook secret.
 UPLOAD_SIGNER=URLSafeTimedSerializer(hmac.new(TOKEN.encode(),b"clipstudio-upload-v1",hashlib.sha256).hexdigest() if TOKEN else secrets.token_hex(32),salt="upload-ticket-v1",signer_kwargs={"digest_method":hashlib.sha256})
 upload_slots=threading.BoundedSemaphore(1)
-def make_upload_ticket(chat,mode,ttl=None):
+def make_upload_ticket(chat,mode,ttl=None,profile=None):
     if ttl is None: ttl=LARGE_UPLOAD_TTL if mode in LARGE_UPLOAD_MODES else UPLOAD_TTL
     if mode not in UPLOAD_MODES: raise ValueError("Invalid upload mode")
-    return UPLOAD_SIGNER.dumps({"c":int(chat),"m":mode,"e":int(time.time())+ttl,"n":secrets.token_urlsafe(18)})
+    payload={"c":int(chat),"m":mode,"e":int(time.time())+ttl,"n":secrets.token_urlsafe(18)}
+    if profile is not None: payload["p"]=profile
+    return UPLOAD_SIGNER.dumps(payload)
 def read_upload_ticket(ticket):
     if len(ticket)>1024: return None
     try:
@@ -72,7 +75,8 @@ def api(method,data=None,files=None):
     if not r.get("ok"): raise RuntimeError("Telegram: "+str(r.get("description","ошибка"))[:180])
     return r["result"]
 def menu():
-    return {"inline_keyboard":[[{"text":"🤖 ИИ нарезка","callback_data":"ai"}],[{"text":"🎦 Баннер","callback_data":"banner"}],[{"text":"🎬 Нарезка","callback_data":"cut"}],[{"text":"💎 STUDIO PRO","callback_data":"studio_menu"}],[{"text":"📂 NEOPY Cloud","callback_data":"studio_history"}]]}
+    rows=([ [{"text":"📱 NEOPY Mini App","web_app":{"url":PUBLIC+"/mini"}}] ] if PUBLIC.startswith("https://") else [])
+    return {"inline_keyboard":rows+[[{"text":"🤖 ИИ нарезка","callback_data":"ai"}],[{"text":"🎦 Баннер","callback_data":"banner"}],[{"text":"🎬 Нарезка","callback_data":"cut"}],[{"text":"💎 STUDIO PRO","callback_data":"studio_menu"}],[{"text":"📂 NEOPY Cloud","callback_data":"studio_history"}]]}
 def back(mode=""):
     rows=[]
     if mode in UPLOAD_MODES: rows.append([{"text":"📤 Загрузить большой файл","callback_data":"upload_"+mode}])
@@ -113,7 +117,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 3.1",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 3.2",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -615,7 +619,7 @@ def browser_upload(ticket):
     chat,mode,expires=data
     limit=upload_limit(mode)
     if request.method=="GET":
-        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 3.1</h1><p>Загрузить исходное видео</p><small>До __LIMIT_GB__ ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
+        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 3.2</h1><p>Загрузить исходное видео</p><small>До __LIMIT_GB__ ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
 const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=__LIMIT_BYTES__;
 const uploadPath=location.pathname.replace(/\/+$/,'');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -737,7 +741,11 @@ b.onclick=async()=>{
     finally: upload_slots.release()
 def finalize_upload(ticket,st,chat,mode):
     # No ffprobe or Telegram network call in the upload request. The worker validates the source.
-    if not submit(chat,mode,{"path":st["path"]},None,notify=False,keep_on_failure=True):
+    payload=UPLOAD_SIGNER.loads(ticket,max_age=LARGE_UPLOAD_TTL)
+    profile=None
+    if mode in ("studio","banner_pro") and "p" in payload:
+        profile=miniapp.job_profile(chat,payload["p"])
+    if not submit(chat,mode,{"path":st["path"]},profile,notify=False,keep_on_failure=True):
         return "Очередь занята. Файл сохранён; повтори подтверждение.",429
     with lock: st["complete"]=True
     logging.info("Browser upload queued: mode=%s bytes=%d",mode,st["total"])
@@ -772,6 +780,8 @@ def handle(u):
     chat=m["chat"]["id"]; text=(m.get("text") or "").strip()
     if text.startswith("/start") or text=="/menu": modes[chat]="home"; show(chat,"home"); return
     if text=="/setbanner": modes[chat]="banner"; show(chat,"banner"); return
+    if text=="/mini":
+        send(chat,"📱 NEOPY Mini App",{"inline_keyboard":[[{"text":"Открыть видеоредактор","web_app":{"url":PUBLIC+"/mini"}}]]} if PUBLIC.startswith("https://") else menu()); return
     if text=="/studio": studio.show(__import__(__name__),chat); return
     if text=="/help": send(chat,"/start — меню\n\nВидео до 20 МБ — Баннер или Нарезка. Ссылки — ИИ нарезка.",menu()); return
     mode=modes.get(chat,"home")
@@ -820,11 +830,18 @@ def register():
     if not PUBLIC: logging.error("Missing RENDER_EXTERNAL_URL"); return
     for _ in range(6):
         try:
-            api("setMyCommands",{"commands":json.dumps([{"command":"start","description":"Главное меню"},{"command":"menu","description":"Инструменты и Studio PRO"},{"command":"help","description":"Помощь"},{"command":"studio","description":"Studio PRO"}],ensure_ascii=False)})
+            api("setMyCommands",{"commands":json.dumps([{"command":"start","description":"Главное меню"},{"command":"menu","description":"Инструменты и Studio PRO"},{"command":"help","description":"Помощь"},{"command":"studio","description":"Studio PRO"},{"command":"mini","description":"Открыть Mini App"}],ensure_ascii=False)})
             api("setWebhook",{"url":PUBLIC+"/telegram","secret_token":SECRET,"allowed_updates":json.dumps(["message","callback_query"]),"max_connections":"2"})
-            logging.info("Telegram webhook registered"); return
+            logging.info("Telegram webhook registered")
+            if PUBLIC.startswith("https://"):
+                try:
+                    api("setChatMenuButton",{"menu_button":json.dumps({"type":"web_app","text":"NEOPY Studio","web_app":{"url":PUBLIC+"/mini"}},ensure_ascii=False)})
+                    logging.info("Telegram Mini App menu registered")
+                except RuntimeError as e: logging.warning("Mini App menu registration failed: %s",str(e)[:120])
+            return
         except Exception as e: logging.warning("Webhook setup failed: %s",type(e).__name__); time.sleep(10)
     logging.error("Unable to register webhook")
+miniapp.mount(__import__(__name__))
 threading.Thread(target=update_worker,daemon=True).start()
 threading.Thread(target=worker,daemon=True).start()
 if TOKEN: threading.Thread(target=register,daemon=True).start()

@@ -13,7 +13,7 @@ COPY patch_vk.py /tmp/patch_vk.py
 RUN python /tmp/patch_vk.py
 RUN node --version && yt-dlp --version && ffmpeg -version && whisper-cli --help >/dev/null 2>&1
 WORKDIR /app
-COPY app.py studio.py banner.mp4 ./
+COPY app.py studio.py miniapp.py mini.html banner.mp4 ./
 COPY smoke_test.py .
-RUN python -m py_compile app.py studio.py smoke_test.py && python smoke_test.py
+RUN python -m py_compile app.py studio.py miniapp.py smoke_test.py && python smoke_test.py
 CMD ["gunicorn","--workers","1","--threads","4","--timeout","120","--bind","0.0.0.0:10000","app:app"]

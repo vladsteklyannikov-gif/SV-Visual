@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="3.1.0"
+    assert client.get("/healthz").json["version"]=="3.2.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -229,3 +229,33 @@ with patch.object(studio,"activity_score",side_effect=lambda a,src,dur,audio,sta
     assert all(y-x>=30 for x,y in zip(moments,moments[1:]))
 assert module.timestamp(3661)=="01:01:01"
 print("Middle-zone selection, opening exclusion, diversity and timestamp tests passed")
+
+import miniapp, hashlib, hmac, json
+from urllib.parse import urlencode
+fake_token="local-test-token"
+def signed(uid=456,age=0):
+    fields={"auth_date":str(int(time.time())-age),"user":json.dumps({"id":uid,"first_name":"test"}),"query_id":"fixture"}
+    key=hmac.new(b"WebAppData",fake_token.encode(),hashlib.sha256).digest()
+    fields["hash"]=hmac.new(key,"\n".join(f"{k}={fields[k]}" for k in sorted(fields)).encode(),hashlib.sha256).hexdigest()
+    return urlencode(fields)
+assert miniapp.authenticate(signed(),fake_token)==456
+assert miniapp.authenticate(signed(age=4000),fake_token) is None
+assert miniapp.authenticate(signed()+"&user=x",fake_token) is None
+assert miniapp.authenticate(signed().replace("fixture","tampered"),fake_token) is None
+with module.app.test_client() as client, patch.object(module,"TOKEN",fake_token):
+    assert client.get("/mini").status_code==200
+    assert client.post("/mini/api",json={"action":"state"}).status_code==401
+    headers={"X-Telegram-Init-Data":signed()}
+    state=client.post("/mini/api",json={"action":"state"},headers=headers)
+    assert state.status_code==200 and state.json["limits"]["ai_express"]==20
+    assert client.post("/mini/api",json={"action":"save","profile":{"count":99}},headers=headers).status_code==400
+    res=client.post("/mini/api",json={"action":"upload","mode":"studio","profile":{"count":3,"length":15}},headers=headers)
+    assert res.status_code==200
+    token=res.json["url"].rsplit("/",1)[1]
+    assert module.read_upload_ticket(token)[:2]==(456,"studio")
+    payload=module.UPLOAD_SIGNER.loads(token)
+    assert payload["p"]["count"]==3 and payload["p"]["length"]==15
+    with patch.object(module,"submit",return_value=True) as submit:
+        res=client.post("/mini/api",json={"action":"link","mode":"studio","profile":{"count":3},"url":"https://youtu.be/example"},headers=headers)
+        assert res.status_code==200 and submit.call_args.args[0]==456 and submit.call_args.args[3]["count"]==3
+print("Telegram Mini App authentication, settings and upload routing tests passed")
