@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as t:
     dur,audio,w,h=probe(output)
     assert (w,h)==(1080,1920) and dur>1.8
 with app.test_client() as client:
-    assert client.get("/healthz").json["version"]=="2.12.0"
+    assert client.get("/healthz").json["version"]=="3.0.0"
     assert client.get("/upload/invalid").status_code==410
 print("CLIP STUDIO smoke tests passed")
 
@@ -195,3 +195,22 @@ with module.app.test_client() as client:
     token=module.make_upload_ticket(777,"cut")
     assert client.get("/upload/"+token+"/status").json["max_bytes"]==2147483648
 print("Mode-specific 20 GiB limits, extended tickets and disk preflight tests passed")
+
+import studio
+assert len(studio.OPTIONS)>=20
+assert studio.snapshot(999)["format"]=="9:16"
+assert studio.FORMATS["1:1"]==(1080,1080)
+assert module.upload_limit("banner_pro")==21474836480
+with tempfile.TemporaryDirectory() as tmp:
+    p=Path(tmp); src=p/"source.mp4"; sub=p/"studio"; sub.mkdir()
+    module.ff("-f","lavfi","-i","testsrc2=s=320x240:r=15","-f","lavfi","-i","sine=frequency=440:sample_rate=48000","-t","2","-c:v","libx264","-threads","1","-c:a","aac",src)
+    profile=dict(studio.DEFAULT,format="1:1",color="vivid",clean=True,upscale=True,viral=False,subtitles=False)
+    output=studio.render_clip(module,src,0,2,sub,True,profile)
+    assert module.probe(output)[2:]==(1080,1080)
+    assert studio.choose(module,src,60,False,dict(studio.DEFAULT,viral=False,count=3,length=15))==[(0.0,None),(22.5,None),(45.0,None)]
+    with patch.object(module,"send") as msg:
+        studio.show(module,123,0)
+        assert module.modes[123]=="studio"
+        assert studio.callback(module,123,"st_0_format")
+        assert studio.snapshot(123)["format"]=="16:9"
+print("Studio PRO profile, custom cuts and real render tests passed")

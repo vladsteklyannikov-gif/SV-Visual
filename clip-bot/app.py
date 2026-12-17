@@ -10,6 +10,7 @@ from flask import Flask, request, abort, Response, send_file
 from itsdangerous import URLSafeTimedSerializer, BadData
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
+import studio
 logging.basicConfig(level=logging.INFO)
 TOKEN=(os.getenv("BOT_TOKEN") or os.getenv("BOT-TOKEN") or "").strip()
 BASE="https://api.telegram.org/bot"+TOKEN
@@ -18,7 +19,7 @@ PUBLIC=os.getenv("RENDER_EXTERNAL_URL","").rstrip("/")
 MAX=20*1024*1024
 UPLOAD_MAX=2*1024*1024*1024
 LARGE_UPLOAD_MAX=20*1024*1024*1024
-LARGE_UPLOAD_MODES=("ai_express","banner")
+LARGE_UPLOAD_MODES=("ai_express","banner","banner_pro")
 def upload_limit(mode): return LARGE_UPLOAD_MAX if mode in LARGE_UPLOAD_MODES else UPLOAD_MAX
 def upload_gb(mode): return upload_limit(mode)//(1024**3)
 CHUNK_MAX=8*1024*1024
@@ -27,7 +28,7 @@ UPLOAD_TTL=7200
 LARGE_UPLOAD_TTL=86400
 partial_uploads={}
 DISK_RESERVE=512*1024*1024
-VERSION="2.12.0"
+VERSION="3.0.0"
 platform_cooldowns={}
 
 RESULT_DIR=Path("/tmp/clipstudio-results"); RESULT_DIR.mkdir(exist_ok=True)
@@ -38,7 +39,7 @@ app.config["MAX_CONTENT_LENGTH"]=1024*1024
 jobs=queue.Queue(3); updates=queue.Queue(100)
 modes={}; banners={}; busy=set(); seen=set(); order=deque(); lock=threading.Lock()
 FONT="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-UPLOAD_MODES=("ai","cut","banner","express","ai_express")
+UPLOAD_MODES=("ai","cut","banner","express","ai_express","studio","banner_pro")
 # Stable signing key survives Render process restarts; distinct from the Telegram webhook secret.
 UPLOAD_SIGNER=URLSafeTimedSerializer(hmac.new(TOKEN.encode(),b"clipstudio-upload-v1",hashlib.sha256).hexdigest() if TOKEN else secrets.token_hex(32),salt="upload-ticket-v1",signer_kwargs={"digest_method":hashlib.sha256})
 upload_slots=threading.BoundedSemaphore(1)
@@ -71,10 +72,12 @@ def api(method,data=None,files=None):
     if not r.get("ok"): raise RuntimeError("Telegram: "+str(r.get("description","ошибка"))[:180])
     return r["result"]
 def menu():
-    return {"inline_keyboard":[[{"text":"🤖 ИИ нарезка","callback_data":"ai"}],[{"text":"🎦 Баннер","callback_data":"banner"}],[{"text":"🎬 Нарезка","callback_data":"cut"}]]}
+    return {"inline_keyboard":[[{"text":"🤖 ИИ нарезка","callback_data":"ai"}],[{"text":"🎦 Баннер","callback_data":"banner"}],[{"text":"🎬 Нарезка","callback_data":"cut"}],[{"text":"💎 STUDIO PRO","callback_data":"studio_menu"}],[{"text":"📂 NEOPY Cloud","callback_data":"studio_history"}]]}
 def back(mode=""):
     rows=[]
-    if mode in ("ai","cut","banner","express","ai_express"): rows.append([{"text":"📤 Загрузить большой файл","callback_data":"upload_"+mode}])
+    if mode in UPLOAD_MODES: rows.append([{"text":"📤 Загрузить большой файл","callback_data":"upload_"+mode}])
+    if mode=="banner": rows.append([{"text":"🎦 Banner PRO","callback_data":"studio_banner"}])
+    if mode in ("ai","cut","express","ai_express"): rows.append([{"text":"💎 Настроить в Studio PRO","callback_data":"studio_menu"}])
     if mode=="cut": rows.append([{"text":"⚡ Экспресс 9:16","callback_data":"express"}])
     if mode=="ai": rows.append([{"text":"⚡ ИИ Экспресс","callback_data":"ai_express"}])
     if mode=="ai_express": rows.append([{"text":"🤖 ИИ с субтитрами","callback_data":"ai"}])
@@ -110,7 +113,7 @@ def picture(mode):
     d.text((146,123),"C L I P   S T U D I O",font=ImageFont.truetype(FONT,15),fill=(109,212,150))
     d.rounded_rectangle((987,80,1119,119),radius=19,outline=(66,192,116),width=2)
     d.ellipse((1000,93,1011,104),fill=(99,255,145))
-    d.text((1021,89),"V 2.12",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
+    d.text((1021,89),"V 3.0",font=ImageFont.truetype(FONT,18),fill=(171,255,193))
     first,second={"home":("CLIP","STUDIO"),"ai":("AI","CLIPS"),"banner":("BANNER","LAB"),"cut":("QUICK","CUT")}[mode]
     d.text((77,208),first,font=ImageFont.truetype(FONT,90),fill=(243,255,246))
     d.text((77,301),second,font=ImageFont.truetype(FONT,90),fill=(113,255,153))
@@ -367,10 +370,10 @@ def smart(src,dur,audio):
 def tc(ms):
     h,ms=divmod(max(0,int(ms)),3600000); m,ms=divmod(ms,60000); s,ms=divmod(ms,1000)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-def subs(src,start,folder,audio):
+def subs(src,start,folder,audio,length=30):
     if not audio: return None
     wav=folder/"speech.wav"
-    ff("-ss",start,"-i",src,"-t","30","-vn","-ar","16000","-ac","1","-c:a","pcm_s16le",wav,timeout=120)
+    ff("-ss",start,"-i",src,"-t",length,"-vn","-ar","16000","-ac","1","-c:a","pcm_s16le",wav,timeout=120)
     out=folder/"recognized"
     run(["whisper-cli","-m","/opt/whisper/ggml-tiny.bin","-f",str(wav),"-l","auto","-t","1","-oj","-of",str(out),"-np"],600)
     doc=json.loads((folder/"recognized.json").read_text())
@@ -385,7 +388,7 @@ def subs(src,start,folder,audio):
             except Exception: raise RuntimeError("Перевод субтитров недоступен. Попробуй русскоязычный исходник.")
         if text:
             import textwrap
-            rows.append((off["from"],min(off["to"],30000),"\n".join(textwrap.wrap(text,32))))
+            rows.append((off["from"],min(off["to"],int(length*1000)),"\n".join(textwrap.wrap(text,32))))
     if not rows: return None
     srt=folder/"subs.srt"
     srt.write_text("\n\n".join(f"{i}\n{tc(a)} --> {tc(b)}\n{txt}" for i,(a,b,txt) in enumerate(rows,1)),encoding="utf-8")
@@ -409,6 +412,7 @@ def transfer_result(chat,path,caption):
     except Exception:
         with lock: results.pop(key,None)
         dst.unlink(missing_ok=True); raise
+    return key
 @app.get("/result/<key>")
 def result_page(key):
     with lock: item=results.get(key)
@@ -444,19 +448,20 @@ def normalize(src,start,length,out,w,h,audio,fps,sar):
     if not audio: args+=["-f","lavfi","-i","anullsrc=r=48000:cl=stereo"]
     args+=["-t",str(length),"-map","0:v:0","-map","0:a:0" if audio else "1:a:0","-vf",f"setsar={sar},fps={fps}","-af","apad",*encoding(w,h),str(out)]
     ff(*args,timeout=1800)
-def insert(chat,src,ad,folder):
+def insert(chat,src,ad,folder,position=50,scale=68,anchor="center"):
     dur,audio,_,_=probe(src); ad_d,ad_a,_,_=probe(ad)
     w,h,fps,sar=video_spec(src)
     if dur<0.2: raise RuntimeError("Слишком короткое видео.")
-    mid=dur/2
+    mid=dur*max(10,min(90,position))/100
     normalize(src,0,mid,folder/"first.mp4",w,h,audio,fps,sar)
     normalize(src,mid,dur-mid,folder/"last.mp4",w,h,audio,fps,sar)
     frame=folder/"freeze.png"
     ff("-ss",mid,"-i",src,"-frames:v","1","-an",frame,timeout=120)
-    ow=max(2,int(w*0.68)//2*2); oh=max(2,int(h*0.68)//2*2)
+    ow=max(2,int(w*scale/100)//2*2); oh=max(2,int(h*scale/100)//2*2)
     args=["-loop","1","-framerate",fps,"-i",str(frame),"-i",str(ad)]
     if not ad_a: args+=["-f","lavfi","-i","anullsrc=r=48000:cl=stereo"]
-    filt=f"[0:v]setsar={sar},fps={fps}[bg];[1:v]scale={ow}:{oh}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[ad];[bg][ad]overlay=(W-w)/2:(H-h)/2:format=auto[v]"
+    xy={"center":"(W-w)/2:(H-h)/2","top":"(W-w)/2:0","bottom":"(W-w)/2:H-h","left":"0:(H-h)/2","right":"W-w:(H-h)/2"}.get(anchor,"(W-w)/2:(H-h)/2")
+    filt=f"[0:v]setsar={sar},fps={fps}[bg];[1:v]scale={ow}:{oh}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[ad];[bg][ad]overlay={xy}:format=auto[v]"
     args+=["-filter_complex",filt,"-map","[v]","-map","1:a:0" if ad_a else "2:a:0","-t",str(ad_d),"-af","apad",*encoding(w,h),str(folder/"ad.mp4")]
     ff(*args,timeout=1800)
     lst=folder/"concat.txt"; lst.write_text("file 'first.mp4'\nfile 'ad.mp4'\nfile 'last.mp4'\n")
@@ -590,7 +595,9 @@ def work(chat,mode,source,fid):
 def worker():
     while True:
         chat,mode,src,fid=jobs.get()
-        try: work(chat,mode,src,fid)
+        try:
+            if mode in ("studio","studio_batch","banner_pro"): studio.process(__import__(__name__),chat,mode,src,fid)
+            else: work(chat,mode,src,fid)
         except Exception as e:
             logging.warning("Job failed (%s): %s",mode,str(e)[:250] if isinstance(e,RuntimeError) else type(e).__name__)
             try:
@@ -601,6 +608,7 @@ def worker():
             with lock: busy.discard(chat)
             jobs.task_done()
 def submit(chat,mode,source,fid=None,notify=True,keep_on_failure=False):
+    if mode in ("studio","studio_batch","banner_pro") and fid is None: fid=studio.snapshot(chat)
     accepted=False
     with lock:
         if chat in busy: result="⏳ Предыдущая задача ещё обрабатывается."
@@ -613,11 +621,11 @@ def submit(chat,mode,source,fid=None,notify=True,keep_on_failure=False):
 def upload_space_required(mode,total,offset=0):
     # Banner keeps normalized parts and a concatenated output alongside the input.
     # This is an estimate, not an upper bound on the encoded result.
-    extra=2*total if mode=="banner" else 512*1024*1024
+    extra=2*total if mode in ("banner","banner_pro") else 512*1024*1024
     return max(0,total-offset)+extra+DISK_RESERVE
 def upload_link(chat,mode):
     if not PUBLIC: send(chat,"Загрузка через браузер пока недоступна.",back(mode)); return
-    if mode=="banner" and not Path("/app/banner.mp4").exists():
+    if mode in ("banner","banner_pro") and not Path("/app/banner.mp4").exists():
         send(chat,"Встроенный рекламный файл отсутствует.",back(mode)); return
     with lock: cleanup_uploads()
     ticket=make_upload_ticket(chat,mode)
@@ -630,7 +638,7 @@ def browser_upload(ticket):
     chat,mode,expires=data
     limit=upload_limit(mode)
     if request.method=="GET":
-        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 2.12</h1><p>Загрузить исходное видео</p><small>До __LIMIT_GB__ ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
+        html="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CLIP STUDIO — Upload</title><style>body{background:#06140b;color:#f5fff7;font:16px system-ui;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:#122c1d;border-radius:22px;padding:24px}h1{color:#69ff9b}input,button,progress{width:100%;margin:12px 0}button{background:#34c76b;color:#07170d;border:0;border-radius:12px;padding:14px;font-weight:700}small{color:#b4d7bf}</style><main><h1>🎬 NEOPY CLIP STUDIO 3.0</h1><p>Загрузить исходное видео</p><small>До __LIMIT_GB__ ГБ и 2 часов. Загрузка частями, без изменения качества исходника. Используй видео, на обработку которых имеешь права.</small><input type="file" id="f" accept="video/*,.mp4,.mov,.mkv,.webm"><button id="b">Загрузить и обработать</button><progress id="p" max="100" value="0"></progress><p id="s" role="status" aria-live="polite">Выбери видео, затем нажми кнопку.</p><small>Если файл находится в iCloud, сначала дождись его загрузки на телефон. При проблемах открой страницу в Safari или Chrome. Не закрывай страницу во время передачи.</small></main><script>
 const f=document.getElementById('f'),b=document.getElementById('b'),p=document.getElementById('p'),s=document.getElementById('s'),MAX=__LIMIT_BYTES__;
 const uploadPath=location.pathname.replace(/\/+$/,'');
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
@@ -773,7 +781,8 @@ def handle(u):
         chat=cb.get("message",{}).get("chat",{}).get("id")
         if not chat: return
         api("answerCallbackQuery",{"callback_query_id":cb["id"]}); mode=cb.get("data","home")
-        if mode.startswith("upload_") and mode[7:] in ("ai","cut","banner","express","ai_express"): upload_link(chat,mode[7:]); return
+        if mode.startswith("upload_") and mode[7:] in UPLOAD_MODES: upload_link(chat,mode[7:]); return
+        if studio.callback(__import__(__name__),chat,mode): return
         if mode=="setbanner": modes[chat]="banner"; show(chat,"banner")
         elif mode=="ai_express":
             modes[chat]=mode; send(chat,"⚡ ИИ ЭКСПРЕСС\n\nПришли ссылку на доступное видео с YouTube, VK Видео, Rutube или другой поддерживаемой площадки. Выбираю пять моментов по главам и популярности (если доступны), иначе равномерно. Для своего файла — анализ звуковой активности. Пять фрагментов по 30 секунд, вертикальная обрезка 1080×1920 (9:16), улучшенное качество HQ, автоматические русские субтитры при наличии речи. Для лучшей детализации выбирается доступный источник высокого разрешения. Время скачивания зависит от площадки.",back(mode))
@@ -786,8 +795,11 @@ def handle(u):
     chat=m["chat"]["id"]; text=(m.get("text") or "").strip()
     if text.startswith("/start") or text=="/menu": modes[chat]="home"; show(chat,"home"); return
     if text=="/setbanner": modes[chat]="banner"; show(chat,"banner"); return
+    if text=="/studio": studio.show(__import__(__name__),chat); return
     if text=="/help": send(chat,"/start — меню\n\nВидео до 20 МБ — Баннер или Нарезка. Ссылки — ИИ нарезка.",menu()); return
-    mode=modes.get(chat,"home"); video=m.get("video") or m.get("document")
+    mode=modes.get(chat,"home")
+    if studio.message(__import__(__name__),chat,mode,m,text): return
+    video=m.get("video") or m.get("document")
     if video:
         mime=video.get("mime_type","")
         if m.get("document") and mime and not mime.startswith("video/") and not str(video.get("file_name","")).lower().endswith(".mp4"): send(chat,"Пришли MP4."); return
@@ -831,7 +843,7 @@ def register():
     if not PUBLIC: logging.error("Missing RENDER_EXTERNAL_URL"); return
     for _ in range(6):
         try:
-            api("setMyCommands",{"commands":json.dumps([{"command":"start","description":"Главное меню"},{"command":"menu","description":"Три инструмента"},{"command":"help","description":"Помощь"}],ensure_ascii=False)})
+            api("setMyCommands",{"commands":json.dumps([{"command":"start","description":"Главное меню"},{"command":"menu","description":"Инструменты и Studio PRO"},{"command":"help","description":"Помощь"},{"command":"studio","description":"Studio PRO"}],ensure_ascii=False)})
             api("setWebhook",{"url":PUBLIC+"/telegram","secret_token":SECRET,"allowed_updates":json.dumps(["message","callback_query"]),"max_connections":"2"})
             logging.info("Telegram webhook registered"); return
         except Exception as e: logging.warning("Webhook setup failed: %s",type(e).__name__); time.sleep(10)
